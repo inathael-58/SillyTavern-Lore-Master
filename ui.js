@@ -215,3 +215,37 @@ export function back() {
 export function goTab(tab) { UI.tab = tab; shell.render(); }
 /** Replace the whole Books stack (e.g. "open this book" from elsewhere). */
 export function goTo(stack) { UI.tab = 'books'; UI.stack = [{ v: 'library' }, ...stack]; shell.render(); }
+
+// ---------------------------------------------------------------- keep the tapped control under the finger
+
+/*
+ * A tap that changes something re-draws the view (or one zone of it). Content above the control can change
+ * height — a chip added to the key list, a section that grows or shrinks — so the control moves on screen and
+ * the next one in a list of choices is no longer where the finger expects it. Safari has no scroll anchoring
+ * to make up for it. So remember which control was tapped and where it was, and after a re-draw scroll the
+ * panel by however far it moved. Only for the tap being handled now: an answer that arrives later finds it gone.
+ */
+let anchor = null;
+const ANCHOR_ATTRS = ['act', 'uid', 'k', 'i', 'v', 'id', 'issue', 'field', 'book', 'step', 'tab'];
+
+/** Note the control being tapped (call before its handler runs). */
+export function markAnchor(el) {
+    const body = shell.root?.querySelector('.lm_body');
+    if (!el || !body?.contains(el) || !el.dataset?.act) { anchor = null; return; }
+    const sel = ANCHOR_ATTRS.filter(a => el.dataset[a] !== undefined)
+        .map(a => `[data-${a}="${CSS.escape(el.dataset[a])}"]`).join('');
+    const index = [...body.querySelectorAll(sel)].indexOf(el);
+    anchor = { sel, index, top: el.getBoundingClientRect().top };
+    const mine = anchor;
+    setTimeout(() => { if (anchor === mine) anchor = null; }, 0);
+}
+
+/** After a re-draw: scroll so the tapped control is back where it was on screen. */
+export function settleAnchor() {
+    if (!anchor) return;
+    const body = shell.root?.querySelector('.lm_body');
+    const el = body?.querySelectorAll(anchor.sel)[Math.max(0, anchor.index)];
+    if (!el) return;
+    const moved = el.getBoundingClientRect().top - anchor.top;
+    if (Math.abs(moved) >= 1) body.scrollTop += moved;
+}

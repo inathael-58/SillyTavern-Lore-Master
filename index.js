@@ -22,7 +22,7 @@ import {
     keyScanner, wouldFire, trimToLimits, expectedLoad, turnSlots, groupsOf, delayed, byPriority, estTokens, bookStats, entriesOf, wiButtonAction } from './lib.js';
 import * as St from './store.js';
 import { settings, save, migrated } from './prefs.js';
-import { esc, icon, on, shell, UI, top, back, goTab, goTo, viewKey, toast, paintRange } from './ui.js';
+import { esc, icon, on, shell, UI, top, back, goTab, goTo, viewKey, toast, paintRange, markAnchor, settleAnchor } from './ui.js';
 import { viewLibrary, viewBook, viewEntry, enterBook, hooks, onFieldEvent, onFocusOut, onToggleDetails, focusAfterRender, autosize } from './editor.js';
 import { viewOrganize, onOrganizeToggle } from './organize.js';
 import { viewUpdate, startUpdate, onUpdateToggle } from './update.js';
@@ -34,7 +34,7 @@ import { installThemePalette } from './theme-palette.js';
 import { installNightAccent } from './night-palette.js';
 
 const LOG = '[LoreMaster]';
-const VERSION = '0.13.0'; // keep in sync with manifest.json
+const VERSION = '0.13.1'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 /** Every file of the extension, so a hard refresh can replace all of them in the browser cache. */
 const FILES = ['index.js', 'lib.js', 'store.js', 'ui.js', 'prefs.js', 'ai.js', 'backup.js', 'cache.js', 'editor.js', 'doctor.js', 'organize.js', 'update.js', 'settingsview.js', 'look.js', 'diagnostics.js', 'theme-palette.js', 'night-palette.js', 'style.css', 'manifest.json'];
@@ -95,6 +95,7 @@ function dispatch(kind, ev) {
     const el = ev.target.closest?.('[data-act]');
     if (!el || !root.contains(el)) return;
     const fn = on[kind][el.dataset.act];
+    if (fn && (kind === 'click' || kind === 'change')) markAnchor(el);
     if (fn) Promise.resolve(fn(el, ev)).catch(e => { console.error(LOG, e); toast.error(String(e?.message ?? e)); });
 }
 function onClick(ev) {
@@ -192,8 +193,10 @@ function render() {
     const nb = root.querySelector('.lm_body');
     if (key !== lastKey) nb.querySelector('.lm_view')?.classList.add('lm_enter');
     nb.scrollTop = UI.scroll.get(key) ?? 0;
+    const sameView = key === lastKey;
     lastKey = key;
     autosize(root);
+    if (sameView) settleAnchor();   // a tap re-drew this view: keep what was tapped under the finger
     focusAfterRender();
 }
 shell.render = render;

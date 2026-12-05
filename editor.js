@@ -13,7 +13,7 @@ import { nameCache, rememberNames } from './cache.js';
 import { backupPut, backupList } from './backup.js';
 import { settings, save } from './prefs.js';
 import * as St from './store.js';
-import { esc, icon, act, shell, UI, top, push, back, goTab, sheet, pickFiles, confirmBox, promptBox, previewBox, pickBook, download, toast, fmt, switchHtml, rangeHtml } from './ui.js';
+import { esc, icon, act, shell, UI, top, push, back, goTab, sheet, pickFiles, confirmBox, promptBox, previewBox, pickBook, download, toast, fmt, switchHtml, rangeHtml, settleAnchor } from './ui.js';
 
 let thaiSeg = null;
 try { thaiSeg = new Intl.Segmenter('th', { granularity: 'word' }); } catch { thaiSeg = null; }
@@ -707,7 +707,7 @@ function scheduleCount(e) {
 
 function zone(name, html) {
     const el = shell.root?.querySelector(`[data-zone="${name}"]`);
-    if (el) el.innerHTML = html;
+    if (el) { el.innerHTML = html; settleAnchor(); }
 }
 
 export function saveBadge() {
