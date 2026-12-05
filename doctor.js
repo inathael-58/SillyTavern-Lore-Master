@@ -102,7 +102,7 @@ async function addBook(name) {
     } catch (e) { toast.error(`${name}: ${e?.message ?? e}`); }
 }
 /** One file → its JSON (a card .png gives the card). Throws with a reason the user can read. */
-async function parseFile(f) {
+export async function parseFile(f) {
     if (/\.png$/i.test(f.name) || f.type === 'image/png') {
         const raw = cardFromPng(await f.arrayBuffer());
         if (!raw) throw new Error('รูปนี้ไม่มีข้อมูลการ์ดตัวละคร');

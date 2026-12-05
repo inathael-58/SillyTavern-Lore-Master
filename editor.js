@@ -30,7 +30,7 @@ const collator = new Intl.Collator(['th', 'en'], { sensitivity: 'base', numeric:
 export const IMPORT_ACCEPT = '.json,application/json,.png,image/png';
 
 /** Hooks the doctor module fills in (avoids a circular import). */
-export const hooks = { checkBook: async () => {}, importFiles: async () => {}, importBooks: async () => [], mergeBooks: () => {}, thaiBook: async () => {}, condenseBook: async () => {}, translateBook: async () => {} };
+export const hooks = { updateBook: async () => {}, checkBook: async () => {}, importFiles: async () => {}, importBooks: async () => [], mergeBooks: () => {}, thaiBook: async () => {}, condenseBook: async () => {}, translateBook: async () => {} };
 
 const PAGE = 60; // entry cards shown at once (books with 500+ entries stay fast)
 const L = { q: '', bookQ: '', filter: 'all', sort: 'book', selecting: false, selected: new Set(), focus: null, limit: PAGE,
@@ -103,6 +103,8 @@ function refreshCard(name) {
 }
 
 async function bookMenu(name) {
+    let picked = null;
+    const pick = () => { picked = pickFiles({ accept: IMPORT_ACCEPT }); };
     const use = St.usage().get(name) ?? new Set();
     const cc = St.currentChar();
     const chatOpen = St.chatBook() !== null;
@@ -121,6 +123,7 @@ async function bookMenu(name) {
             { value: 'rename', label: 'เปลี่ยนชื่อ', icon: 'fa-i-cursor' },
             { value: 'dup', label: 'ทำสำเนา', icon: 'fa-clone' },
             { value: 'merge', label: 'รวมกับเล่มอื่น…', icon: 'fa-object-group' },
+            { value: 'update', label: 'อัปเดตจากไฟล์ใหม่…', icon: 'fa-file-arrow-up', hint: 'ไฟล์เวอร์ชันใหม่ของเล่มนี้ ดูว่าอะไรใหม่หรือเปลี่ยน เลือกก่อนใส่ เล่มยังผูกที่เดิม', now: pick },
             '-',
             { value: 'organize', label: 'ให้ AI จัดหมวดและเก็บชื่อ', icon: 'fa-folder-tree', hint: 'แบ่งหมวดตามเนื้อหา ตั้งชื่อให้สั้นและเป็นระเบียบ ดูก่อนบันทึก' },
             { value: 'thai', label: 'ให้ AI คิดคีย์ไทยทั้งเล่ม', icon: 'fa-language', hint: 'ตรวจและเลือกก่อนเพิ่ม' },
@@ -128,7 +131,7 @@ async function bookMenu(name) {
             { value: 'translate', label: 'ให้ AI แปลเป็นภาษาอังกฤษ', icon: 'fa-globe', hint: 'เอนทรีภาษาเกาหลี ญี่ปุ่น จีน ฯลฯ ดูและแก้ก่อนใช้' },
             { value: 'gloss', label: 'สร้าง / อัปเดตอภิธานชื่อ', icon: 'fa-spell-check', hint: 'ชื่ออังกฤษ = ตัวสะกดไทย จากคีย์ไทยที่มี' },
             { value: 'export', label: 'ดาวน์โหลด .json', icon: 'fa-download' },
-            { value: 'restore', label: 'กู้คืนจากสำรอง…', icon: 'fa-clock-rotate-left', hint: 'ฉบับที่สำรองไว้ก่อนตรวจ & รวม หรือก่อนจัดหมวด (10 ฉบับล่าสุด)' },
+            { value: 'restore', label: 'กู้คืนจากสำรอง…', icon: 'fa-clock-rotate-left', hint: 'ฉบับที่สำรองไว้ก่อนตรวจ & รวม อัปเดตจากไฟล์ หรือจัดหมวด (10 ฉบับล่าสุด)' },
             '-',
             { value: 'delete', label: 'ลบเล่มนี้', icon: 'fa-trash', danger: true },
         ],
@@ -151,6 +154,11 @@ async function bookMenu(name) {
         }
         if (v === 'dup') { const nn = await St.duplicateBook(name); toast.success(`สร้าง “${nn}” แล้ว`); }
         if (v === 'merge') return hooks.mergeBooks([name]);
+        if (v === 'update') {
+            const files = picked ? await picked : [];
+            if (files.length) await hooks.updateBook(name, files[0]);
+            return;
+        }
         if (v === 'organize') return push({ v: 'organize', name });
         if (v === 'thai') return hooks.thaiBook(name);
         if (v === 'condense') return hooks.condenseBook(name);
@@ -228,7 +236,7 @@ async function offerPrimary(name) {
     }
 }
 
-/** Put back a whole-book backup (taken before Check & Merge saves or the AI organiser). */
+/** Put back a whole-book backup (taken before Check & Merge saves, an update from a file or the AI organiser). */
 async function restoreBook(name) {
     const list = await backupList(name).catch(() => []);
     if (!list.length) { toast.info('ยังไม่มีสำรองของเล่มนี้ในเบราว์เซอร์นี้'); return; }
