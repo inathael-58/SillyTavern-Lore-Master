@@ -9,6 +9,7 @@ import {
     textLanguage, entryLanguage, wantsTranslation, translateRequest, parseTranslation, applyTranslation, namesFor,
     keyScanner, trimToLimits, wouldFire, cardFromPng, keyPlan, expectedLoad, turnSlots, delayed,
     LAUNCH_DEFAULT, normLaunchLook, normTopLook, normMenuLook, cleanImage, cleanEmoji,
+    ENTRY_DEFAULTS, GLOSSARY_FLAG, GLOSSARY_TITLE, matchEntries, updatedEntry, entryChanges, planUpdate, applyUpdate, textDiff,
 } from '../lib.js';
 
 /** A JanitorAI export entry, with the fields their files carry. */
@@ -762,4 +763,102 @@ test('World Info button: tap and hold follow the chosen mode', async () => {
     // an open World Info panel still closes with a tap
     assert.equal(a('tap', 'tap', true), 'st');
     assert.equal(a('hold', 'hold', true), 'lm');
+});
+
+// ---------------------------------------------------------------- update a book from a newer file
+
+const stEntry = (uid, comment, key, content, extra = {}) => ({ ...ENTRY_DEFAULTS, uid, displayIndex: uid, comment, key, content, keysecondary: [], ...extra });
+
+test('matchEntries pairs by title, then bare title, text, and keys', () => {
+    const old = [
+        stEntry(0, 'Cody', ['Cody'], 'old cody'),
+        stEntry(1, '[Team Book] Marc Ellis', ['Marc'], 'old marc'),
+        stEntry(2, 'Renamed here', ['gym'], 'The gym is big.'),
+        stEntry(3, 'Tidied title', ['coach', 'โค้ช'], 'old coach'),
+        stEntry(4, 'Only mine', ['x'], 'mine'),
+        stEntry(5, GLOSSARY_TITLE, [], 'g', { extensions: { [GLOSSARY_FLAG]: true } }),
+    ];
+    const next = [
+        stEntry(0, 'Marc Ellis', ['Marc'], 'new marc'),
+        stEntry(1, 'cody', ['Cody'], 'new cody'),
+        stEntry(2, 'Gym', ['gym'], 'The gym is big.'),
+        stEntry(3, 'Coach Ray', ['Coach'], 'new coach'),
+        stEntry(4, 'Brand new', ['new'], 'hello'),
+    ];
+    const m = matchEntries(old, next);
+    assert.deepEqual(m.pairs.map(p => [p.old.uid, p.next.uid, p.by]), [[1, 0, 'bare'], [0, 1, 'title'], [2, 2, 'content'], [3, 3, 'keys']]);
+    assert.deepEqual(m.added.map(e => e.comment), ['Brand new']);
+    assert.deepEqual(m.gone.map(e => e.uid), [4]);   // the glossary is never "gone"
+});
+
+test('matchEntries pairs entries with the same title in order, keys only when unambiguous', () => {
+    const old = [stEntry(0, 'Rule', ['a'], '1'), stEntry(1, 'Rule', ['a'], '2'), stEntry(2, 'P', ['k'], 'p'), stEntry(3, 'Q', ['k'], 'q')];
+    const next = [stEntry(0, 'Rule', ['a'], '1b'), stEntry(1, 'Rule', ['a'], '2b'), stEntry(2, 'R', ['k'], 'r')];
+    const m = matchEntries(old, next);
+    assert.deepEqual(m.pairs.map(p => [p.old.uid, p.next.uid]), [[0, 0], [1, 1]]);
+    assert.deepEqual(m.added.map(e => e.comment), ['R']);
+    assert.deepEqual(m.gone.map(e => e.uid), [2, 3]);
+});
+
+test('updatedEntry keeps the title, own keys and settings unless told otherwise', () => {
+    const old = stEntry(7, '[NPC] Cody', ['Cody', 'โคดี้'], 'old', { order: 250, position: POSITION.atDepth, disable: true, extensions: { [CATEGORY_KEY]: 'NPC' } });
+    const next = stEntry(0, 'Cody', ['cody', 'Cody Hart'], 'new', { keysecondary: ['ball'], order: 100, position: POSITION.before, extensions: { foo: 1 } });
+    const u = updatedEntry(old, next);
+    assert.equal(u.uid, 7);
+    assert.equal(u.comment, '[NPC] Cody');
+    assert.equal(u.content, 'new');
+    assert.deepEqual(u.key, ['cody', 'Cody Hart', 'โคดี้']);
+    assert.deepEqual(u.keysecondary, ['ball']);
+    assert.equal(u.selective, true);
+    assert.equal(u.order, 250);
+    assert.equal(u.disable, true);
+    const ch = entryChanges(old, u);
+    assert.deepEqual(ch.keysAdded, ['Cody Hart']);
+    assert.deepEqual(ch.keysRemoved, []);
+    assert.equal(ch.content, true);
+    assert.deepEqual(ch.settings, []);
+
+    const v = updatedEntry(old, next, { keepKeys: false, keepSettings: false });
+    assert.deepEqual(v.key, ['cody', 'Cody Hart']);
+    assert.equal(v.order, 100);
+    assert.equal(v.disable, false);
+    assert.deepEqual(v.extensions, { [CATEGORY_KEY]: 'NPC', foo: 1 });
+    const ch2 = entryChanges(old, v);
+    assert.deepEqual(ch2.keysRemoved, ['โคดี้']);
+    assert.ok(ch2.settings.includes('order') && ch2.settings.includes('ตำแหน่ง') && ch2.settings.includes('เปิด/ปิด'));
+});
+
+test('planUpdate and applyUpdate: update, add, keep or delete', () => {
+    const world = { entries: {
+        0: stEntry(0, 'A', ['a'], 'same'),
+        3: stEntry(3, 'B', ['b'], 'old b'),
+        5: stEntry(5, 'Mine', ['m'], 'mine'),
+    } };
+    const file = readLorebook([jan(0, 'A', ['a'], 'same'), jan(1, 'B', ['b'], 'new b'), jan(2, 'C', ['c'], 'new c')]).entries;
+    const rows = planUpdate(matchEntries(entriesOf(world), file));
+    assert.deepEqual(rows.map(r => [r.kind, r.take]), [['same', false], ['changed', true], ['new', true], ['gone', false]]);
+    const { world: out, counts } = applyUpdate(world, rows);
+    assert.deepEqual(counts, { updated: 1, added: 1, removed: 0 });
+    assert.equal(out.entries[3].content, 'new b');
+    assert.equal(out.entries[5].content, 'mine');
+    const added = entriesOf(out).at(-1);
+    assert.equal(added.comment, 'C');
+    assert.equal(added.uid, 1);
+    assert.equal(added.displayIndex, 6);
+    assert.equal(world.entries[3].content, 'old b');   // input untouched
+
+    rows.find(r => r.kind === 'gone').take = true;
+    rows.find(r => r.kind === 'new').take = false;
+    const again = applyUpdate(world, rows);
+    assert.deepEqual(again.counts, { updated: 1, added: 0, removed: 1 });
+    assert.equal(again.world.entries[5], undefined);
+});
+
+test('textDiff marks the changed sentence inside a paragraph', () => {
+    const d = textDiff('Cody is 17. He plays guard. He likes rain.\nLine two', 'Cody is 17. He plays center. He likes rain.\nLine two');
+    assert.deepEqual(d.map(p => p.op), ['same', 'del', 'add', 'same']);
+    assert.equal(d[1].text, 'He plays guard. ');
+    assert.equal(d[2].text, 'He plays center. ');
+    assert.deepEqual(textDiff('', 'new'), [{ op: 'add', text: 'new' }]);
+    assert.deepEqual(textDiff('same', 'same'), [{ op: 'same', text: 'same' }]);
 });

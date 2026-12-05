@@ -7,6 +7,7 @@
  *  • diagnose what makes imported books misfire in SillyTavern, and describe each
  *    fix as plain data (a "change") that applyChanges() carries out
  *  • simulate which entries a piece of text would trigger, the way SillyTavern does
+ *  • update a book from a newer file: pair entries, say what changed, and apply what was picked
  */
 
 export const THAI = /[฀-๿]/;
@@ -1522,6 +1523,189 @@ export function applyTranslation(entry, tr, { keepKeys = false } = {}) {
 }
 
 // ---------------------------------------------------------------- character card PNG
+
+// ---------------------------------------------------------------- update a book from a newer file
+
+/** Fields that only say how an entry fires and where it goes (not its title, keys or text). */
+export const SETTING_FIELDS = Object.keys(ENTRY_DEFAULTS).filter(k => !['key', 'keysecondary', 'comment', 'content', 'selective', 'addMemo'].includes(k));
+const SETTING_LABEL = {
+    constant: 'ติดตลอด', disable: 'เปิด/ปิด', position: 'ตำแหน่ง', order: 'order', depth: 'ความลึก', role: 'บทบาท',
+    probability: 'ความน่าจะเป็น', useProbability: 'ความน่าจะเป็น', selectiveLogic: 'เงื่อนไขคีย์รอง', group: 'Inclusion group',
+    groupOverride: 'Inclusion group', groupWeight: 'Inclusion group', sticky: 'Sticky', cooldown: 'Cooldown', delay: 'Delay',
+    excludeRecursion: 'ลูกโซ่', preventRecursion: 'ลูกโซ่', delayUntilRecursion: 'ลูกโซ่', scanDepth: 'การสแกน',
+    caseSensitive: 'การสแกน', matchWholeWords: 'การสแกน', vectorized: 'Vector', outletName: 'Outlet', ignoreBudget: 'งบโทเคน',
+};
+export const settingLabel = k => SETTING_LABEL[k] ?? k;
+
+const lowerSet = list => new Set((list ?? []).map(k => String(k).trim().toLowerCase()));
+const sameValue = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+const fullTitle = e => String(e.comment ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+/** The title without a bracketed prefix: "[Old Book] Cody" → "cody" (merged books carry one). */
+function bareTitleKey(e) {
+    const t = String(e.comment ?? '').trim();
+    const sp = /^[[【〔(（]/.test(t) ? splitCategory(t) : null;
+    return (sp ? sp.rest : t).toLowerCase().replace(/\s+/g, ' ');
+}
+const contentKey = e => String(e.content ?? '').trim().replace(/\s+/g, ' ');
+
+/**
+ * Pair the entries of a book with the entries of a newer file of it.
+ * Tries, in turn: the same title · the same title without a "[book]" prefix · the same text · the same keys,
+ * where the book may have more (keys added here); the last only when it picks out one entry on each side.
+ * Lore Master's glossary entry is left out.
+ * @returns {{ pairs: {old:any, next:any, by:'title'|'bare'|'content'|'keys'}[], added: any[], gone: any[] }}
+ */
+export function matchEntries(oldList, newList) {
+    const olds = oldList.filter(e => !isGlossary(e));
+    const news = newList.filter(e => !isGlossary(e));
+    const takenOld = new Set();
+    const takenNew = new Set();
+    const pairs = [];
+    const pass = (by, keyOf) => {
+        const pool = new Map();
+        for (const e of olds) {
+            if (takenOld.has(e)) continue;
+            const k = keyOf(e);
+            if (!k) continue;
+            if (!pool.has(k)) pool.set(k, []);
+            pool.get(k).push(e);
+        }
+        for (const e of news) {
+            if (takenNew.has(e)) continue;
+            const k = keyOf(e);
+            const list = k && pool.get(k);
+            if (!list?.length) continue;
+            const old = list.shift();
+            takenOld.add(old); takenNew.add(e);
+            pairs.push({ old, next: e, by });
+        }
+    };
+    pass('title', fullTitle);
+    pass('bare', bareTitleKey);
+    pass('content', contentKey);
+    // keys: the book's entry has every key the file's has (and maybe its own, e.g. Thai keys)
+    const keySets = new Map([...olds, ...news].map(e => { const k = lowerSet(e.key); k.delete(''); return [e, k]; }));
+    const covers = (o, n) => { const have = keySets.get(o); for (const k of keySets.get(n)) if (!have.has(k)) return false; return true; };
+    for (const e of news) {
+        if (takenNew.has(e) || !keySets.get(e).size) continue;
+        const cands = olds.filter(o => !takenOld.has(o) && covers(o, e));
+        if (cands.length !== 1) continue;
+        const rivals = news.filter(n => !takenNew.has(n) && keySets.get(n).size && covers(cands[0], n));
+        if (rivals.length !== 1) continue;
+        takenOld.add(cands[0]); takenNew.add(e);
+        pairs.push({ old: cands[0], next: e, by: 'keys' });
+    }
+    const order = new Map(news.map((e, i) => [e, i]));
+    pairs.sort((a, b) => order.get(a.next) - order.get(b.next));
+    return { pairs, added: news.filter(e => !takenNew.has(e)), gone: olds.filter(e => !takenOld.has(e)) };
+}
+
+/**
+ * The book's entry with the file's version laid over it. The title stays the book's (it may have been
+ * tidied or prefixed here); text and keys come from the file.
+ *  - keepKeys: also keep keys the book has and the file does not (e.g. Thai keys added here)
+ *  - keepSettings: keep how the entry fires and where it goes (position, order, on/off …) as in the book
+ */
+export function updatedEntry(old, next, { keepKeys = true, keepSettings = true } = {}) {
+    const out = structuredClone(old);
+    out.content = String(next.content ?? '');
+    const fileKeys = [...(next.key ?? [])];
+    if (keepKeys) {
+        const have = lowerSet(fileKeys);
+        out.key = [...fileKeys, ...(old.key ?? []).filter(k => !have.has(String(k).trim().toLowerCase()))];
+    } else out.key = fileKeys;
+    out.keysecondary = [...(next.keysecondary ?? [])];
+    if (!keepSettings) {
+        for (const k of SETTING_FIELDS) if (k in next) out[k] = structuredClone(next[k]);
+        const keep = Object.fromEntries([CATEGORY_KEY].filter(k => old.extensions?.[k] !== undefined).map(k => [k, old.extensions[k]]));
+        out.extensions = { ...(old.extensions ?? {}), ...structuredClone(next.extensions ?? {}), ...keep };
+    }
+    out.selective = out.keysecondary.length > 0 || (keepSettings ? !!old.selective : !!next.selective);
+    return out;
+}
+
+/** What `updatedEntry` would change: { content, keysAdded[], keysRemoved[], secondary, settings[] } or null if nothing. */
+export function entryChanges(old, updated) {
+    const content = String(old.content ?? '') !== String(updated.content ?? '');
+    const before = lowerSet(old.key);
+    const after = lowerSet(updated.key);
+    const keysAdded = (updated.key ?? []).filter(k => !before.has(String(k).trim().toLowerCase()));
+    const keysRemoved = (old.key ?? []).filter(k => !after.has(String(k).trim().toLowerCase()));
+    const secondary = !sameValue([...lowerSet(old.keysecondary)].sort(), [...lowerSet(updated.keysecondary)].sort());
+    const settings = [...new Set(SETTING_FIELDS.filter(k => !sameValue(old[k] ?? ENTRY_DEFAULTS[k], updated[k] ?? ENTRY_DEFAULTS[k])).map(settingLabel))];
+    return content || keysAdded.length || keysRemoved.length || secondary || settings.length
+        ? { content, keysAdded, keysRemoved, secondary, settings } : null;
+}
+
+/**
+ * Everything the update could do, one row each.
+ * kind: new (only in the file) · changed · same · gone (only in the book). `take` is the suggested pick:
+ * add new ones, update changed ones, keep (do not delete) the ones the file no longer has.
+ */
+export function planUpdate(match, opts = {}) {
+    const rows = [];
+    for (const { old, next, by } of match.pairs) {
+        const updated = updatedEntry(old, next, opts);
+        const ch = entryChanges(old, updated);
+        rows.push({ id: `u${old.uid}`, kind: ch ? 'changed' : 'same', old, next, updated, by, changes: ch, take: !!ch });
+    }
+    match.added.forEach((next, i) => rows.push({ id: `n${i}`, kind: 'new', next, take: true }));
+    for (const old of match.gone) rows.push({ id: `g${old.uid}`, kind: 'gone', old, take: false });
+    return rows;
+}
+
+/**
+ * The book after the picked rows: changed entries updated in place, gone ones deleted,
+ * new ones appended at the end in the file's order. Returns a new world; `world` is not touched.
+ */
+export function applyUpdate(world, rows, template = ENTRY_DEFAULTS) {
+    const out = structuredClone(world);
+    out.entries ??= {};
+    const counts = { updated: 0, added: 0, removed: 0 };
+    for (const r of rows) {
+        if (!r.take) continue;
+        if (r.kind === 'changed') { out.entries[r.old.uid] = structuredClone(r.updated); counts.updated++; }
+        if (r.kind === 'gone' && out.entries[r.old.uid]) { delete out.entries[r.old.uid]; counts.removed++; }
+    }
+    for (const r of rows) {
+        if (!r.take || r.kind !== 'new') continue;
+        const patch = {};
+        for (const [k, v] of Object.entries(r.next)) if (!k.startsWith('_') && k !== 'uid' && k !== 'displayIndex') patch[k] = v;
+        patch.selective = (patch.keysecondary?.length ?? 0) > 0 || !!patch.selective;
+        const e = newEntry(out, template, patch);
+        out.entries[e.uid] = e;
+        counts.added++;
+    }
+    return { world: out, counts };
+}
+
+/**
+ * Old text → new text as pieces: [{ op: 'same' | 'del' | 'add', text }]. Compared line by line, and
+ * sentence by sentence inside a line, so a changed sentence in a long paragraph stands out.
+ */
+export function textDiff(a, b) {
+    const split = s => String(s ?? '').match(/[^\n.!?。！？]*(?:[.!?。！？]+["'”’)\]]*|\n|$)[ \t]*/g)?.filter(Boolean) ?? [];
+    const x = split(a), y = split(b);
+    const merge = list => list.reduce((acc, p) => {
+        const last = acc[acc.length - 1];
+        if (last && last.op === p.op) last.text += p.text; else acc.push({ ...p });
+        return acc;
+    }, []);
+    if (x.length * y.length > 250000) return merge([...(a ? [{ op: 'del', text: String(a) }] : []), ...(b ? [{ op: 'add', text: String(b) }] : [])]);
+    const n = x.length, m = y.length;
+    const L = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = x[i] === y[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+    const out = [];
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+        if (x[i] === y[j]) { out.push({ op: 'same', text: x[i] }); i++; j++; }
+        else if (L[i + 1][j] >= L[i][j + 1]) out.push({ op: 'del', text: x[i++] });
+        else out.push({ op: 'add', text: y[j++] });
+    }
+    while (i < n) out.push({ op: 'del', text: x[i++] });
+    while (j < m) out.push({ op: 'add', text: y[j++] });
+    return merge(out);
+}
 
 /** The character card JSON inside a PNG (tEXt chunk "ccv3", else "chara"), or null. */
 export function cardFromPng(buffer) {

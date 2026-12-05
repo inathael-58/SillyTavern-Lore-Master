@@ -22,9 +22,10 @@ import {
     keyScanner, wouldFire, trimToLimits, expectedLoad, turnSlots, groupsOf, delayed, byPriority, estTokens, bookStats, entriesOf, wiButtonAction } from './lib.js';
 import * as St from './store.js';
 import { settings, save, migrated } from './prefs.js';
-import { esc, icon, on, shell, UI, top, back, goTab, viewKey, toast, paintRange } from './ui.js';
+import { esc, icon, on, shell, UI, top, back, goTab, goTo, viewKey, toast, paintRange } from './ui.js';
 import { viewLibrary, viewBook, viewEntry, enterBook, hooks, onFieldEvent, onFocusOut, onToggleDetails, focusAfterRender, autosize } from './editor.js';
 import { viewOrganize, onOrganizeToggle } from './organize.js';
+import { viewUpdate, startUpdate, onUpdateToggle } from './update.js';
 import { viewDoctor, checkBook, importFiles, importBooks, startMerge, initDoctor, thaiBook, condenseBook, translateBook, enterDoctor, onDoctorToggle } from './doctor.js';
 import { viewSettings } from './settingsview.js';
 import { applyLaunch, applyTop, applyMenu, setAlert, openLookEditor } from './look.js';
@@ -33,10 +34,10 @@ import { installThemePalette } from './theme-palette.js';
 import { installNightAccent } from './night-palette.js';
 
 const LOG = '[LoreMaster]';
-const VERSION = '0.12.2'; // keep in sync with manifest.json
+const VERSION = '0.13.0'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 /** Every file of the extension, so a hard refresh can replace all of them in the browser cache. */
-const FILES = ['index.js', 'lib.js', 'store.js', 'ui.js', 'prefs.js', 'ai.js', 'backup.js', 'cache.js', 'editor.js', 'doctor.js', 'organize.js', 'settingsview.js', 'look.js', 'diagnostics.js', 'theme-palette.js', 'night-palette.js', 'style.css', 'manifest.json'];
+const FILES = ['index.js', 'lib.js', 'store.js', 'ui.js', 'prefs.js', 'ai.js', 'backup.js', 'cache.js', 'editor.js', 'doctor.js', 'organize.js', 'update.js', 'settingsview.js', 'look.js', 'diagnostics.js', 'theme-palette.js', 'night-palette.js', 'style.css', 'manifest.json'];
 
 // Extensions > Lore Master > Diagnose (and /lore-debug): opens Lore Master, measures it, reports.
 const DIAG = createDiagnostics({
@@ -53,6 +54,11 @@ const DIAG = createDiagnostics({
 const W = St.WIref;
 
 hooks.checkBook = checkBook;
+hooks.updateBook = async (name, file) => {
+    if (!await startUpdate(name, file)) return;
+    if (UI.open) goTo([{ v: 'book', name }, { v: 'update', name }]);
+    else openLM([{ v: 'book', name }, { v: 'update', name }]);
+};
 // the picker can outlive the panel (closed while choosing): show the result either way
 hooks.importFiles = async files => { await importFiles(files); if (files?.length && !UI.open) openLM(null, 'doctor'); };
 hooks.importBooks = async files => {
@@ -81,7 +87,7 @@ function ensureRoot() {
     root.addEventListener('input', ev => { paintRange(ev.target); if (!onFieldEvent(ev)) dispatch('input', ev); });
     root.addEventListener('keydown', onKeydown);
     root.addEventListener('focusout', onFocusOut);
-    root.addEventListener('toggle', ev => { onToggleDetails(ev); onDoctorToggle(ev); onOrganizeToggle(ev); }, true);
+    root.addEventListener('toggle', ev => { onToggleDetails(ev); onDoctorToggle(ev); onOrganizeToggle(ev); onUpdateToggle(ev); }, true);
     return root;
 }
 
@@ -152,7 +158,7 @@ function render() {
     let view;
     try {
         view = UI.tab === 'doctor' ? viewDoctor() : UI.tab === 'settings' ? viewSettings()
-            : v.v === 'book' ? viewBook(v) : v.v === 'entry' ? viewEntry(v) : v.v === 'organize' ? viewOrganize(v) : viewLibrary();
+            : v.v === 'book' ? viewBook(v) : v.v === 'entry' ? viewEntry(v) : v.v === 'organize' ? viewOrganize(v) : v.v === 'update' ? viewUpdate(v) : viewLibrary();
     } catch (e) {
         console.error(LOG, e);
         view = { title: 'Lore Master', body: `<div class="lm_card lm_err">เกิดข้อผิดพลาด: ${esc(e?.message ?? e)}</div>` };
