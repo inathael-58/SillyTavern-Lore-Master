@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     detectFormat, readLorebook, mergeBooks, toWorld, cleanKeys, titleParts, splitCategory, categorize, CATEGORY_KEY, ORIG_TITLE_KEY, ORG_FALLBACK, organizePlanRequest, parseOrganizePlan, organizeSystem, parseOrganizeReply, organizeRequest, keyMatches, firingKey,
-    simulate, diagnose, applyChanges, overCap, capVsConstants, estTokens, LOGIC, POSITION, GENERIC_WORDS, AMBIGUOUS_NAME_WORDS, findDeadLogicIssues,
+    simulate, diagnose, diagnoseLensStats, condenseBurnScore, applyChanges, overCap, capVsConstants, estTokens, LOGIC, POSITION, GENERIC_WORDS, AMBIGUOUS_NAME_WORDS, findDeadLogicIssues,
     entryStatus, entriesOf, freeUid, newEntry, keyWarnings, entryWarnings, entryMatches, positionShort, bookStats, SORTS,
     parseJsonLoose, normalizeThaiText, properNames, collectNames, deriveNames, nameRequest, parseNameReply, entrySuggestions, preferThaiKey, vetThaiKey, toNegativeLookaheadKey, glossaryLines, glossaryContent, parseGlossary, upsertGlossaryList,
     isGlossary, pickGlossary, CONDENSE_PROMPTS, detectCondenseKind, condenseRequest, condenseBudget, validateCondensed, cleanCondensed, LONG_TOKENS,
@@ -1383,6 +1383,45 @@ test('keyScanner Aho-Corasick matches overlapping keys, regex keys, macros, and 
     const hits = scan('Ken Kaneki met Kitima and มาร์คัส');
     assert.ok(hits.has(a) && hits.has(b) && hits.has(c) && hits.has(d) && hits.has(e));
 });
+
+test('diagnoseLensStats detects overfire, midword, blocked, honors _origUid and minScans; condenseBurnScore ranks burn', () => {
+    const entries = [
+        { ...stEntry(0, 'Overfire', ['sword', 'Excalibur'], 'Long text '.repeat(30)), _origUid: 10 },
+        { ...stEntry(1, 'Midword', ['ยา', 'สมุนไพร'], 'Healing herbs.'), _origUid: 20 },
+        { ...stEntry(2, 'Blocked', ['Castle'], 'Big castle.'), _origUid: 30 },
+        { ...stEntry(3, 'Const', [], 'Always on.', { constant: true }), _origUid: 40 },
+    ];
+    const lensStats = {
+        scans: 10,
+        entries: {
+            '10': { hits: 9, lastHitAgo: 0, keyHits: { sword: 8, Excalibur: 1 }, midwordHits: 0, cuts: {}, near: {} },
+            '20': { hits: 2, lastHitAgo: 1, keyHits: { ยา: 2 }, midwordHits: 2, midwordSample: { key: 'ยา', snip: 'พยายาม' }, cuts: {}, near: {} },
+            '30': { hits: 1, lastHitAgo: 5, keyHits: { Castle: 1 }, midwordHits: 0, cuts: { budget: 1 }, near: { group: 2 } },
+            '40': { hits: 10, lastHitAgo: 0, keyHits: {}, midwordHits: 0, cuts: {}, near: {} },
+        },
+    };
+    assert.deepEqual(diagnoseLensStats(entries, { scans: 4, entries: lensStats.entries }, { minScans: 5 }), [], 'respects minScans threshold');
+
+    const issues = diagnose(entries, { lensStats });
+    const over = issues.find(i => i.id === 'lens_overfire');
+    assert.ok(over && over.severity === 'high' && over.changes.length === 1);
+    assert.equal(over.changes[0].uid, 0, 'change targets working uid');
+    assert.equal(over.changes[0].key, 'sword');
+    assert.equal(over.changes[0].checked, false, 'overfire removal is unchecked for review');
+
+    const mid = issues.find(i => i.id === 'lens_midword');
+    assert.ok(mid && mid.changes.length === 1 && mid.changes[0].key === 'ยา' && mid.changes[0].checked === false);
+    assert.ok(mid.examples[0].includes('พยายาม'));
+
+    const blk = issues.find(i => i.id === 'lens_blocked');
+    assert.ok(blk && blk.changes.length === 0 && blk.examples.some(x => x.includes('Blocked')));
+
+    // condenseBurnScore
+    assert.equal(condenseBurnScore(entries[0], lensStats.entries['10']), estTokens(entries[0].content) * 9);
+    assert.equal(condenseBurnScore(entries[0], { hits: 0 }), 0);
+    assert.equal(condenseBurnScore(entries[0], null), 0);
+});
+
 
 
 

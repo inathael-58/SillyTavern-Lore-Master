@@ -14,6 +14,7 @@ import { nameCache, rememberNames } from './cache.js';
 import { backupPut, backupList } from './backup.js';
 import { settings, save } from './prefs.js';
 import * as St from './store.js';
+import { lensBookStats, lensEntryStat } from './lens.js';
 import { esc, icon, act, shell, UI, top, push, back, goTab, sheet, pickFiles, confirmBox, promptBox, previewBox, pickBook, download, toast, fmt, switchHtml, rangeHtml, settleAnchor } from './ui.js';
 
 let thaiSeg = null;
@@ -276,12 +277,62 @@ export async function enterBook(name) {
     await St.openBook(name);
 }
 
+function sumVals(obj) {
+    return Object.values(obj ?? {}).reduce((n, v) => n + (Number(v) || 0), 0);
+}
+function lensWarnText(st) {
+    if (!st) return '';
+    const bits = [];
+    if (st.midwordHits > 0) bits.push(`ติดกลางคำ ${st.midwordHits} ครั้ง`);
+    if ((st.cuts?.budget ?? 0) > 0) bits.push(`ถูกตัดงบ ${st.cuts.budget} ครั้ง`);
+    if (st.repeatAnomalies > 0) bits.push(`ผิดปกติข้ามรอบ ${st.repeatAnomalies} ครั้ง`);
+    return bits.join(' · ');
+}
+function lensBadgeHtml(e, lens) {
+    if (!lens?.scans) return '';
+    const st = lens.entries?.[String(e._origUid ?? e.uid)];
+    const warn = lensWarnText(st);
+    const hitPill = st?.hits > 0 ? `<span class="lm_lenspill" title="ติด ${st.hits} จาก ${lens.scans} เทิร์นในแชทนี้">${st.hits}/${lens.scans}</span>` : '';
+    const dot = warn ? `<span class="lm_lensdot" title="${esc(warn)}" aria-label="${esc(warn)}"></span>` : '';
+    return hitPill + dot;
+}
+
 export function viewBook(v) {
     const book = St.cur;
     if (!book || book.name !== v.name) return { title: v.name, sub: 'กำลังโหลด…', body: '<div class="lm_empty"><span class="lm_spin"></span></div>' };
     const all = St.entryList();
     const wc = warnCtx();
-    const list = all.filter(FILTERS[L.filter].fn).filter(e => entryMatches(e, L.bookQ));
+    const lens = lensBookStats(v.name);
+    const hasLens = !!(lens && lens.scans > 0);
+    const activeFilters = { ...FILTERS };
+    if (hasLens) {
+        activeFilters.lens_hot = {
+            label: 'ติดบ่อย',
+            fn: e => {
+                if (e.disable || e.constant || lens.scans < 3) return false;
+                const st = lens.entries?.[String(e._origUid ?? e.uid)];
+                return !!st && st.hits / lens.scans >= 0.5;
+            },
+        };
+        activeFilters.lens_cold = {
+            label: 'ไม่เคยติด',
+            fn: e => {
+                if (e.disable || e.constant) return false;
+                const st = lens.entries?.[String(e._origUid ?? e.uid)];
+                return !st || (st.hits ?? 0) === 0;
+            },
+        };
+        activeFilters.lens_cut = {
+            label: 'เกือบติด/ถูกตัด',
+            fn: e => {
+                const st = lens.entries?.[String(e._origUid ?? e.uid)];
+                return !!st && (sumVals(st.cuts) + sumVals(st.near)) > 0;
+            },
+        };
+    } else if (!activeFilters[L.filter]) {
+        L.filter = 'all';
+    }
+    const list = all.filter(activeFilters[L.filter].fn).filter(e => entryMatches(e, L.bookQ));
     if (L.sort !== 'book') list.sort(SORTS[L.sort].fn);
     const tokens = all.filter(e => !e.disable).reduce((n, e) => n + estTokens(e.content), 0);
     const use = St.usage().get(v.name) ?? new Set();
@@ -306,11 +357,11 @@ export function viewBook(v) {
           <button class="lm_btn lm_sortbtn" data-act="book-sort" aria-label="เรียง">${icon('fa-arrow-down-wide-short')}<span>${SORTS[L.sort].label}</span></button>
           <button class="lm_btn lm_sortbtn" data-act="book-view" aria-label="มุมมอง">${icon(settings().entryView === 'row' ? 'fa-list' : 'fa-table-cells-large')}</button>
         </div>
-        <div class="lm_chiprow">${Object.entries(FILTERS).map(([k, f]) => {
+        <div class="lm_chiprow">${Object.entries(activeFilters).map(([k, f]) => {
             const n = k === 'all' ? all.length : all.filter(f.fn).length;
             return `<button class="lm_fchip ${L.filter === k ? 'lm_on' : ''}" data-act="book-filter" data-k="${k}" ${!n && k !== 'all' ? 'disabled' : ''}>${f.label} <b>${n}</b></button>`;
         }).join('')}</div>
-        <div class="lm_entrybox">${entriesBlock(list, all, wc)}</div>
+        <div class="lm_entrybox">${entriesBlock(list, all, wc, hasLens ? lens : null)}</div>
         <div class="lm_bottom_pad"></div>
         ${L.selecting ? selectBar(list) : `<button class="lm_fab" data-act="entry-new" aria-label="เพิ่มเอนทรี">${icon('fa-plus')}</button>`}`,
     };
@@ -318,23 +369,38 @@ export function viewBook(v) {
 
 /**
  * The entries of one book, as one list or in sections:
- *   ติดในแชทนี้ (what the scans of this chat put in, latest turn first) — when there is any,
+ *   ติดในแชทนี้ (from Lore Lens scan history if available, else in-memory firedIn),
  *   then one section per title category ("[NPC] Cody", "สถานที่: ตลาด") when the book uses them,
  *   then ไม่มีหมวด for the rest. Closed sections render nothing until opened (books of 500+ entries).
  */
-function entriesBlock(list, all, wc) {
+function entriesBlock(list, all, wc, lens = null) {
     drawn = new Map();
     if (!list.length) return `<div class="lm_empty">${icon('fa-feather')}<div>${all.length ? 'ไม่เจอเอนทรีที่ตรง' : 'เล่มนี้ยังว่าง กด + เพื่อเพิ่มเอนทรีแรก'}</div></div>`;
     let html = '';
-    const f = globalThis.LoreMaster?.fired?.(St.cur?.name);
-    if (f && !L.selecting) {
-        const hit = list.filter(e => f.turns.has(String(e.uid)))
-            .sort((a, b) => f.last.has(String(b.uid)) - f.last.has(String(a.uid)) || f.turns.get(String(b.uid)) - f.turns.get(String(a.uid)));
-        if (hit.length) {
-            const nLast = hit.filter(e => f.last.has(String(e.uid))).length;
-            html += section('__fired', `${icon('fa-bolt')} ติดในแชทนี้`, hit, wc, {
-                note: nLast ? `เทิร์นล่าสุด ${nLast}` : '', hot: new Set(hit.filter(e => f.last.has(String(e.uid))).map(e => e.uid)), cls: 'lm_group_fired',
-            });
+    if (!L.selecting) {
+        if (lens?.scans > 0) {
+            const stOf = e => lens.entries?.[String(e._origUid ?? e.uid)];
+            const hit = list.filter(e => (stOf(e)?.hits ?? 0) > 0)
+                .sort((a, b) => Number(stOf(b)?.lastHitAgo === 0) - Number(stOf(a)?.lastHitAgo === 0) || (stOf(b)?.hits ?? 0) - (stOf(a)?.hits ?? 0));
+            if (hit.length) {
+                const hotSet = new Set(hit.filter(e => stOf(e)?.lastHitAgo === 0).map(e => e.uid));
+                html += section('__fired', `${icon('fa-bolt')} ติดในแชทนี้`, hit, wc, {
+                    note: hotSet.size ? `เทิร์นล่าสุด ${hotSet.size} · ${lens.scans} เทิร์น` : `${lens.scans} เทิร์น`,
+                    hot: hotSet, cls: 'lm_group_fired', lens,
+                });
+            }
+        } else {
+            const f = globalThis.LoreMaster?.fired?.(St.cur?.name);
+            if (f) {
+                const hit = list.filter(e => f.turns.has(String(e.uid)))
+                    .sort((a, b) => f.last.has(String(b.uid)) - f.last.has(String(a.uid)) || f.turns.get(String(b.uid)) - f.turns.get(String(a.uid)));
+                if (hit.length) {
+                    const nLast = hit.filter(e => f.last.has(String(e.uid))).length;
+                    html += section('__fired', `${icon('fa-bolt')} ติดในแชทนี้`, hit, wc, {
+                        note: nLast ? `เทิร์นล่าสุด ${nLast}` : '', hot: new Set(hit.filter(e => f.last.has(String(e.uid))).map(e => e.uid)), cls: 'lm_group_fired', lens,
+                    });
+                }
+            }
         }
     }
     const cats = settings().groupBy === 'title' ? categorize(all) : new Map();
@@ -349,22 +415,22 @@ function entriesBlock(list, all, wc) {
         }
         for (const name of [...groups.keys()].sort(collator.compare)) {
             const arr = groups.get(name);
-            html += section(`c:${name}`, `${icon('fa-folder')} ${esc(name)}`, arr, wc, { titles: new Map(arr.map(e => [e.uid, cats.get(e.uid).rest])) });
+            html += section(`c:${name}`, `${icon('fa-folder')} ${esc(name)}`, arr, wc, { titles: new Map(arr.map(e => [e.uid, cats.get(e.uid).rest])), lens });
         }
-        if (rest.length) html += section('__rest', `${icon('fa-folder-open')} ไม่มีหมวด`, rest, wc, {});
+        if (rest.length) html += section('__rest', `${icon('fa-folder-open')} ไม่มีหมวด`, rest, wc, { lens });
         return html;
     }
     if (html) html += `<div class="lm_h lm_allhead">${icon('fa-list')} ทุกเอนทรี <small>· ${list.length}</small></div>`;
-    return html + `<div class="${listCls()}">${list.slice(0, L.limit).map(e => entryItem(e, wc)).join('')}</div>
+    return html + `<div class="${listCls()}">${list.slice(0, L.limit).map(e => entryItem(e, wc, undefined, false, lens)).join('')}</div>
         ${list.length > L.limit ? `<div class="lm_row lm_centerrow"><button class="lm_btn" data-act="book-more">${icon('fa-angles-down')} แสดงเพิ่ม (อีก ${list.length - L.limit})</button></div>` : ''}`;
 }
 
 const listCls = () => `lm_entries ${settings().entryView === 'row' ? 'lm_rows' : ''}`;
-const entryItem = (e, wc, title, hot) => settings().entryView === 'row' ? entryRow(e, wc, title, hot) : entryCard(e, wc, title, hot);
+const entryItem = (e, wc, title, hot, lens) => settings().entryView === 'row' ? entryRow(e, wc, title, hot, lens) : entryCard(e, wc, title, hot, lens);
 
 /** One collapsible section. Searching opens every section that has a match. */
-function section(key, label, list, wc, { titles = new Map(), hot = new Set(), note = '', cls = '' }) {
-    drawn.set(key, { list, titles, hot });
+function section(key, label, list, wc, { titles = new Map(), hot = new Set(), note = '', cls = '', lens = null }) {
+    drawn.set(key, { list, titles, hot, lens });
     const open = !!L.bookQ.trim() || L.openGroups.has(key);
     const tokens = list.reduce((n, e) => n + (e.disable ? 0 : estTokens(e.content)), 0);
     return `
@@ -378,12 +444,12 @@ function sectionBody(key, wc = warnCtx()) {
     const g = drawn.get(key);
     if (!g) return '';
     const lim = L.glimit[key] ?? PAGE;
-    return `<div class="${listCls()}">${g.list.slice(0, lim).map(e => entryItem(e, wc, g.titles.get(e.uid), g.hot.has(e.uid))).join('')}</div>
+    return `<div class="${listCls()}">${g.list.slice(0, lim).map(e => entryItem(e, wc, g.titles.get(e.uid), g.hot.has(e.uid), g.lens)).join('')}</div>
       ${g.list.length > lim ? `<div class="lm_row lm_centerrow"><button class="lm_btn" data-act="group-more" data-group="${esc(key)}">${icon('fa-angles-down')} แสดงเพิ่ม (อีก ${g.list.length - lim})</button></div>` : ''}`;
 }
 
 /** One line per entry: status, name, tokens, switch. Fits two to three times as many on a phone. */
-function entryRow(e, wc, title, hot) {
+function entryRow(e, wc, title, hot, lens = null) {
     const st = entryStatus(e);
     const warns = entryWarnings(e, wc);
     const sel = L.selected.has(e.uid);
@@ -393,13 +459,14 @@ function entryRow(e, wc, title, hot) {
       <span class="lm_stdot"></span>
       <span class="lm_erow_title">${esc(title || e.comment || '(ไม่มีชื่อ)')}</span>
       ${hot ? `<span class="lm_hot" title="ติดเทิร์นล่าสุด">${icon('fa-bolt')}</span>` : ''}
+      ${lensBadgeHtml(e, lens)}
       ${warns.length ? `<span class="lm_erow_warn" title="${esc(warns.join('\n'))}">${icon('fa-triangle-exclamation')}</span>` : ''}
       <span class="lm_erow_tok">${fmt(estTokens(e.content))}</span>
       ${L.selecting ? '' : `<span data-stop>${switchHtml(`data-act="entry-toggle" data-uid="${e.uid}"`, !e.disable, e.disable ? 'เปิดใช้' : 'ปิดใช้')}</span>`}
     </div>`;
 }
 
-function entryCard(e, wc, title, hot) {
+function entryCard(e, wc, title, hot, lens = null) {
     const st = entryStatus(e);
     const warns = entryWarnings(e, wc);
     const keys = e.key ?? [];
@@ -418,6 +485,7 @@ function entryCard(e, wc, title, hot) {
           <span class="lm_stdot" title="${{ key: 'ติดเมื่อเจอคีย์', constant: 'ติดตลอด', off: 'ปิดอยู่', vector: 'Vector' }[st]}"></span>
           <span class="lm_entry_title">${esc(title || e.comment || '(ไม่มีชื่อ)')}</span>
           ${hot ? `<span class="lm_hot" title="ติดเทิร์นล่าสุด">${icon('fa-bolt')}</span>` : ''}
+          ${lensBadgeHtml(e, lens)}
           ${warns.length ? `<span class="lm_warnpill" title="${esc(warns.join('\n'))}">${icon('fa-triangle-exclamation')} ${warns.length}</span>` : ''}
         </div>
         ${st === 'constant' ? '<div class="lm_keys"><span class="lm_kchip lm_kconst">ติดตลอด</span></div>'
@@ -543,6 +611,7 @@ export function viewEntry(v) {
             <div class="lm_hint">เช่น คีย์ “Cody” + คีย์รอง “บาส, สนาม” แบบ “ต้องเจอคำใดคำหนึ่ง” = ติดเฉพาะตอนพูดถึง Cody เรื่องบาส</div>
           </details>
           <div class="lm_livetest" data-zone="live">${liveTest(e)}</div>
+          ${lensStatsCard(e)}
         </section>
 
         <section class="lm_card lm_sec">
@@ -653,6 +722,16 @@ function chipBox(e, field) {
     const keys = e[field] ?? [];
     const wc = warnCtx();
     const warns = [];
+    const lens = field === 'key' ? lensBookStats(St.cur?.name) : null;
+    const st = lens?.scans > 0 ? lensEntryStat(St.cur?.name, e) : null;
+    const keyHitsLower = new Map();
+    if (st?.keyHits) {
+        for (const [k, n] of Object.entries(st.keyHits)) {
+            const lk = String(k).toLowerCase();
+            keyHitsLower.set(lk, (keyHitsLower.get(lk) ?? 0) + Number(n || 0));
+        }
+    }
+    const neverFired = [];
     const chips = keys.map((k, i) => {
         const w = field === 'key' ? keyWarnings(k, wc) : [];
         const lvl = w.some(x => x.level === 'bad') ? 'bad' : w.some(x => x.level === 'warn') ? 'warn' : w.length ? 'info' : '';
@@ -660,10 +739,55 @@ function chipBox(e, field) {
         const isThai = field === 'key' && THAI.test(k);
         const first = isThai && keys.find(x => THAI.test(x)) === k;
         const star = isThai ? `<button class="lm_chipstar ${first ? 'lm_on' : ''}" data-act="chip-star" data-i="${i}" title="${first ? 'ตัวสะกดที่ใช้ในอภิธาน' : 'ใช้เป็นตัวสะกดในอภิธาน'}" aria-label="ใช้ ${esc(k)} เป็นตัวสะกดในอภิธาน" ${first ? 'disabled' : ''}>${icon('fa-star')}</button>` : '';
-        return `<span class="lm_chip ${lvl ? `lm_chip_${lvl}` : ''} ${isThai ? 'lm_chip_th' : THAI.test(k) ? 'lm_chip_th' : ''}">${star}${esc(k)}<button data-act="chip-x" data-field="${field}" data-i="${i}" aria-label="ลบคีย์ ${esc(k)}">${icon('fa-xmark')}</button></span>`;
+        const cnt = keyHitsLower.get(String(k).toLowerCase()) ?? 0;
+        if (field === 'key' && lens?.scans >= 5 && cnt === 0) neverFired.push(k);
+        const cntBadge = cnt > 0 ? `<small class="lm_chipcnt">×${cnt}</small>` : '';
+        return `<span class="lm_chip ${lvl ? `lm_chip_${lvl}` : ''} ${isThai ? 'lm_chip_th' : THAI.test(k) ? 'lm_chip_th' : ''}">${star}${esc(k)}${cntBadge}<button data-act="chip-x" data-field="${field}" data-i="${i}" aria-label="ลบคีย์ ${esc(k)}">${icon('fa-xmark')}</button></span>`;
     }).join('');
+    const coldHint = neverFired.length && !e.constant
+        ? `<div class="lm_hint">${icon('fa-circle-info')} ยังไม่เคยติดใน ${lens.scans} เทิร์นล่าสุด: ${neverFired.slice(0, 6).map(k => `<code>${esc(k)}</code>`).join(' ')}${neverFired.length > 6 ? ` +${neverFired.length - 6}` : ''}</div>`
+        : '';
     return `<div class="lm_chipbox" data-field="${field}">${chips}<input class="lm_chipin" data-act="chip-in" data-field="${field}" placeholder="${keys.length ? 'เพิ่ม…' : field === 'key' ? 'พิมพ์คีย์…' : 'พิมพ์คีย์รอง…'}" enterkeyhint="enter" autocapitalize="off" autocomplete="off"></div>
-      ${warns.length ? `<ul class="lm_keywarn">${warns.join('')}</ul>` : ''}`;
+      ${warns.length ? `<ul class="lm_keywarn">${warns.join('')}</ul>` : ''}${coldHint}`;
+}
+
+function lensStatsCard(e) {
+    const lens = lensBookStats(St.cur?.name);
+    if (!lens || !(lens.scans > 0)) return '';
+    const st = lensEntryStat(St.cur?.name, e);
+    const hits = st?.hits ?? 0;
+    const pct = Math.round((hits / lens.scans) * 100);
+    const agoText = st?.lastHitAgo === 0 ? 'เทิร์นล่าสุด' : st?.lastHitAgo > 0 ? `ย้อนไป ${st.lastHitAgo} เทิร์น` : 'ยังไม่เคยติด';
+    const srcBits = [];
+    if (st?.sources?.user) srcBits.push(`ผู้เล่น ${st.sources.user}`);
+    if (st?.sources?.bot) srcBits.push(`บอท ${st.sources.bot}`);
+    if (st?.sources?.rec) srcBits.push(`ลูกโซ่ ${st.sources.rec}`);
+    const cutsN = sumVals(st?.cuts);
+    const nearN = sumVals(st?.near);
+    const cutNearBits = [];
+    if (cutsN) cutNearBits.push(`ถูกตัด ${cutsN}`);
+    if (nearN) cutNearBits.push(`เกือบติด ${nearN}`);
+    const alerts = [];
+    if (st?.midwordHits > 0) {
+        const sample = st.midwordSample ? ` (${st.midwordSample.key ? `“${st.midwordSample.key}”` : ''}${st.midwordSample.snip ? ` ใน “${st.midwordSample.snip}”` : ''})` : '';
+        alerts.push(`ติดกลางคำ ${st.midwordHits} ครั้ง${sample}`);
+    }
+    if ((st?.cuts?.budget ?? 0) > 0) alerts.push(`ถูกตัดเพราะงบโทเคนเต็ม ${st.cuts.budget} ครั้ง`);
+    if (st?.repeatAnomalies > 0) alerts.push(`พบความผิดปกติข้ามรอบ ${st.repeatAnomalies} ครั้ง`);
+    return `
+    <div class="lm_lenscard">
+      <div class="lm_lenscard_head">
+        <b>${icon('fa-chart-simple')} สถิติในแชทนี้ (Lore Lens)</b>
+        <button class="lm_link" data-act="open-lens">${icon('fa-arrow-up-right-from-square')} เปิด Lore Lens</button>
+      </div>
+      <div class="lm_lenscard_meta">
+        <span>ติด <b>${hits}/${lens.scans}</b> เทิร์น (${pct}%)</span>
+        <span>ล่าสุด: ${esc(agoText)}</span>
+        ${hits > 0 && srcBits.length ? `<span>ที่มา: ${esc(srcBits.join(' · '))}</span>` : ''}
+        ${hits === 0 && cutNearBits.length ? `<span>${esc(cutNearBits.join(' · '))}</span>` : ''}
+      </div>
+      ${alerts.length ? `<div class="lm_warn lm_mt">${icon('fa-triangle-exclamation')} ${alerts.map(esc).join(' · ')}</div>` : ''}
+    </div>`;
 }
 
 function charFilterBox(e) {
@@ -1162,6 +1286,7 @@ act('change', {
         e.characterFilter = { names: [], tags: [], ...(e.characterFilter ?? {}), isExclude: el.checked };
         St.touch();
     },
+    'open-lens': () => { globalThis.LoreLens?.open?.('stats'); },
 });
 
 /** Field bindings (data-f) and chip inputs losing focus. Called by the shell. */

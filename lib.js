@@ -1323,12 +1323,129 @@ export function diagnose(entries, ctx = {}) {
         });
     }
 
+    if (ctx.lensStats) {
+        issues.push(...diagnoseLensStats(entries, ctx.lensStats, { minScans: ctx.lensMinScans ?? 5 }));
+    }
+
     for (const i of issues) for (const c of i.changes) c.issue = i.id;
     // recommended order: what fixes the explosion without touching keys first, key edits after
-    const ORDER = ['recursion', 'constant', 'dupes', 'messy', 'foreign', 'nokeys', 'everywhere', 'generic', 'clash', 'hubkeys', 'big', 'thai'];
-    issues.sort((a, b) => ORDER.indexOf(a.id) - ORDER.indexOf(b.id) || SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]);
+    const ORDER = ['recursion', 'selfrec', 'deadlogic', 'constant', 'dupes', 'unicode', 'messy', 'foreign', 'nokeys', 'everywhere', 'lens_overfire', 'lens_midword', 'lens_blocked', 'generic', 'clash', 'hubkeys', 'thaiSpelling', 'big', 'thai'];
+    const rankOf = id => { const i = ORDER.indexOf(id); return i < 0 ? ORDER.length : i; };
+    issues.sort((a, b) => rankOf(a.id) - rankOf(b.id) || SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity]);
     void byUid;
     return issues;
+}
+
+/**
+ * Pure diagnostics from real Lore Lens per-chat trigger statistics.
+ * Uses `String(e._origUid ?? e.uid)` so re-indexed working entries in doctor.js map to true book UIDs.
+ */
+export function diagnoseLensStats(entries, lensBookStats, { minScans = 5 } = {}) {
+    if (!lensBookStats || Number(lensBookStats.scans) < minScans) return [];
+    const scans = Number(lensBookStats.scans);
+    const byUid = lensBookStats.entries ?? {};
+    const live = entries.filter(e => !e.disable && !isGlossary(e));
+    const statOf = e => byUid[String(e._origUid ?? e.uid)] ?? null;
+    const issues = [];
+
+    // 1) Over-firing non-constant entries (>= 80% of scans)
+    const overChanges = [];
+    const overExamples = [];
+    for (const e of live) {
+        if (e.constant) continue;
+        const st = statOf(e);
+        if (!st || (st.hits ?? 0) / scans < 0.8) continue;
+        const pct = Math.round((st.hits / scans) * 100);
+        const topEntry = Object.entries(st.keyHits ?? {}).sort((a, b) => b[1] - a[1])[0];
+        const topKey = topEntry?.[0] ?? '';
+        const ownedKey = topKey && (e.key ?? []).find(k => String(k).toLowerCase() === topKey.toLowerCase());
+        const detail = `${nameOf(e)} (${st.hits}/${scans} = ${pct}%${topKey ? ` · คีย์ “${topKey}” ×${topEntry[1]}` : ''})`;
+        overExamples.push(detail);
+        if (ownedKey) {
+            overChanges.push(change({
+                op: 'removeKey', uid: e.uid, key: ownedKey, checked: false,
+                label: `${detail} — ลบคีย์ “${ownedKey}” หรือตั้งเป็นติดตลอดถ้าตั้งใจ`,
+            }));
+        }
+    }
+    if (overExamples.length) {
+        issues.push({
+            id: 'lens_overfire', kind: 'keys', short: 'เอนทรีติดเกือบทุกเทิร์น (จากสถิติจริง)',
+            severity: 'high',
+            title: `เอนทรีที่ไม่ใช่ติดตลอดแต่ติดเกือบทุกเทิร์น ${overExamples.length} ตัว (Lore Lens)`,
+            why: `จากสถิติจริง ${scans} เทิร์นในแชทนี้ เอนทรีเหล่านี้ติดตั้งแต่ 80% ขึ้นไป มักเกิดจากคีย์ที่กว้างเกินไป`,
+            fix: 'ลบคีย์ที่ทำให้ติดบ่อยเกินไปออก หรือถ้าตั้งใจให้ติดทุกเทิร์นให้เปลี่ยนเป็น “ติดตลอด” แทน',
+            tradeoff: 'ไม่ติ๊กไว้ให้อัตโนมัติ ควรดูคีย์ที่ติดบ่อยก่อนตัดสินใจลบ',
+            examples: overExamples.slice(0, 8),
+            changes: overChanges,
+        });
+    }
+
+    // 2) Mid-word false triggers observed in real chat
+    const midChanges = [];
+    const midExamples = [];
+    for (const e of live) {
+        const st = statOf(e);
+        if (!st || !(st.midwordHits > 0)) continue;
+        const sampleKey = st.midwordSample?.key || '';
+        const snip = st.midwordSample?.snip || '';
+        const ownedKey = sampleKey && (e.key ?? []).find(k => String(k).toLowerCase() === sampleKey.toLowerCase());
+        const detail = `${nameOf(e)}: ติดกลางคำ ${st.midwordHits} ครั้ง${sampleKey ? ` จากคีย์ “${sampleKey}”` : ''}${snip ? ` (${snip})` : ''}`;
+        midExamples.push(detail);
+        if (ownedKey) {
+            midChanges.push(change({
+                op: 'removeKey', uid: e.uid, key: ownedKey, checked: false,
+                label: `${detail} — ลบคีย์ “${ownedKey}” หรือเปลี่ยนเป็น regex`,
+            }));
+        }
+    }
+    if (midExamples.length) {
+        issues.push({
+            id: 'lens_midword', kind: 'keys', short: 'คีย์ติดกลางคำอื่นในแชทจริง',
+            severity: 'mid',
+            title: `พบคีย์ที่ติดกลางคำอื่นในแชทจริง ${midExamples.length} เอนทรี (Lore Lens)`,
+            why: 'Lore Lens พบว่าคีย์เหล่านี้ไปจับติดกลางคำอื่นที่ไม่เกี่ยวข้องในแชทจริง',
+            fix: 'ลบคีย์ที่ชนออก หรือปรับเป็นคำที่จำเพาะขึ้น / regex แบบ negative lookahead',
+            tradeoff: 'ไม่ติ๊กไว้ให้อัตโนมัติ ควรตรวจตัวอย่างคำที่ชนก่อนลบ',
+            examples: midExamples.slice(0, 8),
+            changes: midChanges,
+        });
+    }
+
+    // 3) Blocked by budget or lost in inclusion group (>= 2 times)
+    const blockedExamples = [];
+    for (const e of live) {
+        const st = statOf(e);
+        if (!st) continue;
+        const bCut = Number(st.cuts?.budget ?? 0);
+        const gNear = Number(st.near?.group ?? 0);
+        if (bCut + gNear < 2) continue;
+        const parts = [];
+        if (bCut) parts.push(`ถูกตัดงบ ${bCut} ครั้ง`);
+        if (gNear) parts.push(`แพ้กลุ่ม ${gNear} ครั้ง`);
+        blockedExamples.push(`${nameOf(e)}: ${parts.join(', ')}`);
+    }
+    if (blockedExamples.length) {
+        issues.push({
+            id: 'lens_blocked', kind: 'info', short: 'ถูกตัดงบหรือแพ้กลุ่มบ่อย',
+            severity: 'mid',
+            title: `เอนทรีที่ถูกตัดงบหรือแพ้ในกลุ่มบ่อย ${blockedExamples.length} ตัว (Lore Lens)`,
+            why: 'เอนทรีเหล่านี้เจอคีย์แล้วแต่ถูกตัดออกเพราะงบโทเคนเต็มหรือแพ้ใน Inclusion Group บ่อย ลองเพิ่ม Order ย่อเนื้อหา หรือตรวจน้ำหนักกลุ่ม',
+            examples: blockedExamples.slice(0, 8),
+            changes: [],
+        });
+    }
+
+    return issues;
+}
+
+/**
+ * Actual token burn score for ranking condense candidates: `estTokens * hits` (0 when never hit).
+ */
+export function condenseBurnScore(entry, entryStat) {
+    const hits = Number(entryStat?.hits ?? 0);
+    if (hits <= 0) return 0;
+    return estTokens(entry?.content ?? '') * hits;
 }
 
 // ---------------------------------------------------------------- applying fixes

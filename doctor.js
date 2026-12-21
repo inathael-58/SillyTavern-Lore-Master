@@ -6,10 +6,11 @@
 import {
     readLorebook, detectFormat, mergeBooks, diagnose, applyChanges, simulate, summarize, toWorld, capVsConstants,
     estTokens, FORMAT_LABEL, POSITION, cardFromPng, LONG_TOKENS, THAI, cleanKeys, isGlossary, upsertGlossaryList, glossaryLines,
-    keyPlan, NAME_SYSTEM, collectNames, deriveNames, nameRequest, parseNameReply, entrySuggestions, preferThaiKey, LANG_LABEL, vetThaiKey, CONDENSE_PROMPTS, detectCondenseKind, condenseRequest, condenseBudget, validateCondensed, textDiff,
+    keyPlan, NAME_SYSTEM, collectNames, deriveNames, nameRequest, parseNameReply, entrySuggestions, preferThaiKey, LANG_LABEL, vetThaiKey, CONDENSE_PROMPTS, detectCondenseKind, condenseRequest, condenseBudget, validateCondensed, condenseBurnScore, textDiff,
     entryLanguage, wantsTranslation, orderForTranslation, TRANSLATE_SYSTEM, translateRequest, translateBudget, parseTranslation, applyTranslation,
 } from './lib.js';
 import * as St from './store.js';
+import { lensBookStats } from './lens.js';
 import { settings, save } from './prefs.js';
 import { esc, icon, act, shell, goTab, goTo, toast, download, fmt, UI, pickFiles } from './ui.js';
 import { isThaiDictWord, IMPORT_ACCEPT } from './editor.js';
@@ -60,9 +61,12 @@ function scanOpts() {
     // Only consider the inspected sources owned by the active character when every source is a non-global ST book linked to them
     const bookBelongsToChar = S.sources.length > 0
         && S.sources.every(s => s.book && !globals.has(s.book) && ownedSet.has(s.book));
+    const singleBook = S.sources.length === 1 ? S.sources[0].book : '';
+    const lensStats = singleBook ? lensBookStats(singleBook) : null;
     return {
         names: { char: c.name2 ?? '', user: c.name1 ?? '' },
         bookBelongsToChar,
+        lensStats,
         recursive: S.simRecursive ?? !!W.world_info_recursive,
         wholeWords: !!W.world_info_match_whole_words,
         caseSensitive: !!W.world_info_case_sensitive,
@@ -635,11 +639,29 @@ function openCondensePicker() {
     S.cpick = new Set(live().filter(e => estTokens(e.content) > LONG_TOKENS).map(e => e.uid));
 }
 function condensePicker() {
-    const list = live().filter(e => estTokens(e.content) > 200).sort((a, b) => estTokens(b.content) - estTokens(a.content));
+    const singleBook = S.sources.length === 1 ? S.sources[0].book : '';
+    const lens = singleBook ? lensBookStats(singleBook) : null;
+    const hasLens = !!(lens && lens.scans > 0);
+    const statOf = e => hasLens ? (lens.entries?.[String(e._origUid ?? e.uid)] ?? null) : null;
+    const list = live().filter(e => estTokens(e.content) > 200).sort((a, b) => {
+        if (hasLens) {
+            const ba = condenseBurnScore(a, statOf(a));
+            const bb = condenseBurnScore(b, statOf(b));
+            if (bb !== ba) return bb - ba;
+        }
+        return estTokens(b.content) - estTokens(a.content);
+    });
     return `
-      <div class="lm_dim">ติ๊กไว้ให้แล้วเฉพาะที่ยาวเกิน ${LONG_TOKENS} โทเคน · ย่อทีละเอนทรี (1 เอนทรี = 1 ครั้ง)</div>
+      <div class="lm_dim">ติ๊กไว้ให้แล้วเฉพาะที่ยาวเกิน ${LONG_TOKENS} โทเคน${hasLens ? ` · เรียงตามโทเคนที่เผาจริงจาก Lore Lens (${lens.scans} เทิร์น)` : ''} · ย่อทีละเอนทรี (1 เอนทรี = 1 ครั้ง)</div>
       <div class="lm_row lm_mini"><button class="lm_link" data-act="d-cpickall" data-v="1">เลือกทั้งหมด</button><button class="lm_link" data-act="d-cpickall" data-v="0">ไม่เลือกเลย</button></div>
-      <div class="lm_pick_list">${list.map(e => `<label class="lm_checkrow"><input type="checkbox" data-act="d-cpickone" data-uid="${e.uid}" ${S.cpick.has(e.uid) ? 'checked' : ''}><span class="lm_grow">${esc(nameOf(e))}</span><small>≈${fmt(estTokens(e.content))}</small></label>`).join('') || '<div class="lm_dim">ไม่มีเอนทรียาว</div>'}</div>
+      <div class="lm_pick_list">${list.map(e => {
+          const st = statOf(e);
+          const burn = hasLens ? condenseBurnScore(e, st) : 0;
+          const meta = burn > 0
+              ? `≈${fmt(estTokens(e.content))} · ติด ${st.hits}/${lens.scans} (เผา ≈${fmt(burn)})`
+              : `≈${fmt(estTokens(e.content))}`;
+          return `<label class="lm_checkrow"><input type="checkbox" data-act="d-cpickone" data-uid="${e.uid}" ${S.cpick.has(e.uid) ? 'checked' : ''}><span class="lm_grow">${esc(nameOf(e))}</span><small>${meta}</small></label>`;
+      }).join('') || '<div class="lm_dim">ไม่มีเอนทรียาว</div>'}</div>
       <label class="lm_label">ย่อให้เหลือประมาณ</label>
       <div class="lm_seg lm_seg3">${[[0.65, 'สองในสาม'], [0.5, 'ครึ่งหนึ่ง'], [0.35, 'หนึ่งในสาม']].map(([v, l]) => `<button class="lm_segbtn ${S.cratio === v ? 'lm_on' : ''}" data-act="d-cratio" data-v="${v}">${l}</button>`).join('')}</div>
       <div class="lm_row lm_wrap lm_mt">
