@@ -6,8 +6,8 @@
 import {
     readLorebook, detectFormat, mergeBooks, diagnose, applyChanges, simulate, summarize, toWorld, capVsConstants,
     estTokens, FORMAT_LABEL, POSITION, cardFromPng, LONG_TOKENS, THAI, cleanKeys, isGlossary, upsertGlossaryList, glossaryLines,
-    keyPlan, NAME_SYSTEM, collectNames, deriveNames, nameRequest, parseNameReply, entrySuggestions, preferThaiKey, LANG_LABEL, vetThaiKey, CONDENSE_SYSTEM, condenseRequest, cleanCondensed,
-    entryLanguage, wantsTranslation, TRANSLATE_SYSTEM, translateRequest, translateBudget, parseTranslation, applyTranslation,
+    keyPlan, NAME_SYSTEM, collectNames, deriveNames, nameRequest, parseNameReply, entrySuggestions, preferThaiKey, LANG_LABEL, vetThaiKey, CONDENSE_PROMPTS, detectCondenseKind, condenseRequest, condenseBudget, validateCondensed, textDiff,
+    entryLanguage, wantsTranslation, orderForTranslation, TRANSLATE_SYSTEM, translateRequest, translateBudget, parseTranslation, applyTranslation,
 } from './lib.js';
 import * as St from './store.js';
 import { settings, save } from './prefs.js';
@@ -505,6 +505,18 @@ async function prepareThai() {
     const entries = needThai();
     if (!entries.length || S.job) return;
     const { names, byEntry, derived } = collectNames(entries);
+    // Attach a short content snippet from the first owning entry for disambiguating names
+    const snipByLower = new Map();
+    for (const e of entries) {
+        const snip = String(e.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+        if (!snip) continue;
+        for (const lower of byEntry.get(e.uid) ?? []) {
+            if (!snipByLower.has(lower)) snipByLower.set(lower, snip);
+        }
+    }
+    for (const n of names) {
+        if (!n.snip && snipByLower.has(n.lower)) n.snip = snipByLower.get(n.lower);
+    }
     const cache = await nameCache();
     const todo = names.filter(n => !cache.has(n.lower));
     S.thaiPlan = { uids: entries.map(e => e.uid), names, byEntry, derived, todo, cached: names.length - todo.length, calls: Math.ceil(todo.length / NAME_BATCH) };
@@ -534,6 +546,7 @@ async function startThai() {
     if (!p || S.job) return;
     S.thaiPlan = null;
     const results = new Map(await nameCache());
+    const knownThai = glossaryLines(S.work).map(l => [l.en, l.th]);
     const queue = [];
     for (let i = 0; i < p.todo.length; i += NAME_BATCH) queue.push({ list: p.todo.slice(i, i + NAME_BATCH), retry: false });
     S.job = { kind: 'thai', done: 0, total: queue.length, label: '', abort: new AbortController(), errors: [] };
@@ -544,8 +557,8 @@ async function startThai() {
         const chunk = queue.shift();
         try {
             const res = await ask({
-                task: 'keys', system: NAME_SYSTEM, user: nameRequest(chunk.list), maxTokens: 120 * chunk.list.length + 400, signal: job.abort.signal,
-                accept: text => { const m = parseNameReply(text, chunk.list); if (!m.size) throw new Error('ไม่ได้ชื่อไหนกลับมาเลย'); return m; },
+                task: 'keys', system: NAME_SYSTEM, user: nameRequest(chunk.list, { knownThai }), maxTokens: 120 * chunk.list.length + 400, signal: job.abort.signal,
+                accept: text => parseNameReply(text, chunk.list),
                 onTry: label => { job.label = `${label} · ${chunk.list.length} ชื่อ`; jobUpdate(); },
             });
             for (const [k, v] of res) results.set(k, v);
@@ -571,8 +584,8 @@ async function startThai() {
     if (S.job !== job) return; // the book changed meanwhile: these results belong to the old one
     const errs = job.errors;
     S.job = null;
+    // Derive single-word names in memory only; do not persist derived entries into IndexedDB
     deriveNames(results, p.derived);
-    await rememberNames(new Map([...p.derived.keys()].filter(k => results.has(k)).map(k => [k, results.get(k)])));
     // offer per entry
     const wc = { names: scanOpts().names, isThaiDictWord };
     S.thai = new Map();
@@ -635,6 +648,8 @@ function condensePicker() {
       </div>`;
 }
 
+const CONDENSE_KIND_LABEL = { character: 'ตัวละคร', world: 'โลก/ฉาก', rule: 'กฎ/ระบบ' };
+
 function startCondense() {
     const list = S.work.filter(e => S.cpick?.has(e.uid));
     if (!list.length || S.job) return;
@@ -648,12 +663,13 @@ function startCondense() {
         for (const e of list) {
             if (job.abort.signal.aborted) break;
             try {
-                const text = await ask({
-                    task: 'condense', system: CONDENSE_SYSTEM, user: condenseRequest(e, ratio), maxTokens: Math.max(600, Math.round(estTokens(e.content) * 1.2)), signal: job.abort.signal,
-                    accept: out => { const t = cleanCondensed(out, e.content); if (!t) throw new Error('ได้เนื้อหาที่ใช้ไม่ได้'); return t; },
+                const kind = detectCondenseKind(e);
+                const res = await ask({
+                    task: 'condense', system: CONDENSE_PROMPTS[kind], user: condenseRequest(e, ratio, { kind }), maxTokens: condenseBudget(e, ratio), signal: job.abort.signal,
+                    accept: out => validateCondensed(out, e.content, { kind }),
                     onTry: label => { job.label = `${label} · ${nameOf(e)}`; jobUpdate(); },
                 });
-                S.condensed.set(e.uid, { text, on: true });
+                S.condensed.set(e.uid, { text: res.text, warnings: res.warnings, kind, on: true });
             } catch (err) {
                 if (job.abort.signal.aborted) break;
                 job.errors.push(`${nameOf(e)}: ${String(err?.message ?? err).split('\n')[0]}`);
@@ -679,9 +695,15 @@ function condenseReview() {
       <div class="lm_sugrows">${rows.map(([e, r]) => `
         <div class="lm_sugrow">
           <label class="lm_checkrow lm_inline"><input type="checkbox" data-act="d-con" data-uid="${e.uid}" ${r.on ? 'checked' : ''}>
-            <span class="lm_grow"><b>${esc(nameOf(e))}</b><br><small>≈${fmt(estTokens(e.content))} → ≈${fmt(estTokens(r.text))} โทเคน (${Math.round(estTokens(r.text) / Math.max(1, estTokens(e.content)) * 100)}%)</small></span></label>
+            <span class="lm_grow"><b>${esc(nameOf(e))}</b><br><small>≈${fmt(estTokens(e.content))} → ≈${fmt(estTokens(r.text))} โทเคน (${Math.round(estTokens(r.text) / Math.max(1, estTokens(e.content)) * 100)}%)${r.kind ? ` · ${esc(CONDENSE_KIND_LABEL[r.kind] ?? r.kind)}` : ''}</small></span></label>
+          ${r.warnings?.length ? `<div class="lm_warn">${icon('fa-triangle-exclamation')} ${r.warnings.map(esc).join(' · ')}</div>` : ''}
           <button class="lm_link" data-act="d-cexp" data-uid="${e.uid}">${S.cexpand.has(e.uid) ? 'ซ่อน' : 'ดู / แก้'}</button>
-          ${S.cexpand.has(e.uid) ? `<textarea class="lm_input lm_preview" rows="10" data-act="d-cedit" data-uid="${e.uid}">${esc(r.text)}</textarea>` : ''}
+          ${S.cexpand.has(e.uid) ? `
+            <textarea class="lm_input lm_preview" rows="10" data-act="d-cedit" data-uid="${e.uid}">${esc(r.text)}</textarea>
+            <details class="lm_orig"><summary>เทียบกับต้นฉบับ</summary>
+              <small>เนื้อหา: <span class="lm_udel">ตัดออก</span> · <span class="lm_uadd">เพิ่มเข้ามา</span></small>
+              <div class="lm_utext">${textDiff(e.content, r.text).map(p =>
+                  p.op === 'same' ? esc(p.text) : `<span class="${p.op === 'add' ? 'lm_uadd' : 'lm_udel'}">${esc(p.text)}</span>`).join('')}</div></details>` : ''}
         </div>`).join('')}</div>
       <div class="lm_row lm_wrap">
         <button class="lm_btn lm_primary" data-act="d-capply" ${on.length ? '' : 'disabled'}>${icon('fa-check')} ใช้ ${on.length} เอนทรี (ประหยัด ≈${fmt(saved)} โทเคน)</button>
@@ -729,7 +751,7 @@ function translatePicker() {
 }
 
 function startTranslate() {
-    const list = S.work.filter(e => S.tpick?.has(e.uid));
+    const list = orderForTranslation(S.work.filter(e => S.tpick?.has(e.uid)));
     if (!list.length || S.job) return;
     S.translated = new Map();
     S.tpick = null;
@@ -747,7 +769,7 @@ function startTranslate() {
                 });
                 // later entries spell these names the same way
                 for (const [orig, en] of tr.names) if (!S.tnames.has(orig)) S.tnames.set(orig, en);
-                S.translated.set(e.uid, { comment: tr.comment, key: tr.key, keysecondary: tr.keysecondary, content: tr.content, on: true });
+                S.translated.set(e.uid, { comment: tr.comment, key: tr.key, keysecondary: tr.keysecondary, content: tr.content, keyWarn: tr.keyWarn, on: true });
             } catch (err) {
                 if (job.abort.signal.aborted) break;
                 job.errors.push(`${nameOf(e)}: ${String(err?.message ?? err).split('\n')[0]}`);
@@ -780,6 +802,7 @@ function translateReview() {
           <label class="lm_checkrow lm_inline"><input type="checkbox" data-act="d-ton" data-uid="${e.uid}" ${r.on ? 'checked' : ''}>
             <span class="lm_grow lm_minw0"><b>${esc(r.comment || nameOf(e))}</b><br><small>${esc(nameOf(e))} · ${esc(langOf(e))} → อังกฤษ · ≈${fmt(estTokens(r.content))} โทเคน</small></span></label>
           <div class="lm_dim lm_tkeys">คีย์: ${after.key.map(k => `<span>${esc(k)}</span>`).join(' ') || '—'}${after.keysecondary.length ? ` · คีย์รอง: ${after.keysecondary.map(k => `<span>${esc(k)}</span>`).join(' ')}` : ''}</div>
+          ${r.keyWarn?.length ? `<div class="lm_warn">${icon('fa-triangle-exclamation')} คีย์ที่ควรดู: ${r.keyWarn.map(x => `<b>${esc(x.k)}</b> (${esc(x.warnings[0]?.text ?? '')})`).join(' · ')}</div>` : ''}
           <button class="lm_link" data-act="d-texp" data-uid="${e.uid}">${open ? 'ซ่อน' : 'ดู / แก้'}</button>
           ${open ? `
             <label class="lm_label">ชื่อเอนทรี</label>

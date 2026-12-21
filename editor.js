@@ -6,7 +6,7 @@
 import {
     entryStatus, entryWarnings, entryMatches, keyWarnings, positionShort, positionInfo, POSITION_INFO, ROLE_INFO,
     LOGIC_INFO, TRIGGER_INFO, SORTS, estTokens, categorize, cleanKeys, firingKey, THAI, entriesOf, LONG_TOKENS, isGlossary,
-    NAME_SYSTEM, properNames, collectNames, deriveNames, nameRequest, parseNameReply, entrySuggestions, preferThaiKey, LANG_LABEL, vetThaiKey, CONDENSE_SYSTEM, condenseRequest, cleanCondensed,
+    NAME_SYSTEM, properNames, collectNames, deriveNames, nameRequest, parseNameReply, entrySuggestions, preferThaiKey, LANG_LABEL, vetThaiKey, glossaryLines, CONDENSE_PROMPTS, detectCondenseKind, condenseRequest, condenseBudget, validateCondensed,
     noteRemovedKeys, clearRemovedKeys,
 } from './lib.js';
 import { ask } from './ai.js';
@@ -786,9 +786,10 @@ async function suggestThai(e, { fresh = false } = {}) {
         let results = new Map([...cache].filter(([k]) => wanted.includes(k)));
         const fromCache = !fresh && list.every(n => results.has(n.lower));
         if (!fromCache) {
-            // the editor sends the content too, so nicknames can be found
+            // the editor sends the content and existing book glossary too, so spellings stay consistent
+            const knownThai = glossaryLines(St.entryList()).map(l => [l.en, l.th]);
             results = await ask({
-                task: 'keys', system: NAME_SYSTEM, user: nameRequest(list, { context: e.content }), maxTokens: 200 * list.length + 400,
+                task: 'keys', system: NAME_SYSTEM, user: nameRequest(list, { context: e.content, knownThai }), maxTokens: 200 * list.length + 400,
                 accept: text => parseNameReply(text, list),
                 onTry: label => { cur.label = label; if (ekey(curEntry() ?? {}) === k) zone('thaisug', thaiSugBox(e)); },
             });
@@ -816,13 +817,14 @@ function condenseBar(e) {
 async function condenseEntry(e) {
     const k = ekey(e);
     const ratio = Number(settings().condenseRatio) || 0.5;
+    const kind = detectCondenseKind(e);
     aiBusy.set(k, 'กำลังถาม AI…');
     zone('condense', condenseBar(e));
-    let text = null;
+    let res = null;
     try {
-        text = await ask({
-            task: 'condense', system: CONDENSE_SYSTEM, user: condenseRequest(e, ratio), maxTokens: Math.max(600, Math.round(estTokens(e.content) * 1.2)),
-            accept: out => { const t = cleanCondensed(out, e.content); if (!t) throw new Error('ได้เนื้อหาที่ใช้ไม่ได้ (ยาวเท่าเดิม สั้นเกินไป หรือ {{char}}/{{user}} หาย)'); return t; },
+        res = await ask({
+            task: 'condense', system: CONDENSE_PROMPTS[kind], user: condenseRequest(e, ratio, { kind }), maxTokens: condenseBudget(e, ratio),
+            accept: out => validateCondensed(out, e.content, { kind }),
             onTry: label => { aiBusy.set(k, `กำลังถาม ${label}…`); if (curEntry()?.uid === e.uid) zone('condense', condenseBar(e)); },
         });
     } catch (err) {
@@ -830,12 +832,15 @@ async function condenseEntry(e) {
     }
     aiBusy.delete(k);
     if (curEntry()?.uid === e.uid) zone('condense', condenseBar(e));
-    if (!text) return;
-    const before = estTokens(e.content), after = estTokens(text);
+    if (!res) return;
+    const before = estTokens(e.content), after = estTokens(res.text);
+    const warnHtml = res.warnings.length
+        ? `<div class="lm_warn lm_mt">${icon('fa-triangle-exclamation')} ${res.warnings.map(esc).join(' · ')}</div>`
+        : '';
     const edited = await previewBox({
         title: 'เนื้อหาที่ย่อแล้ว',
-        text: `≈${fmt(before)} → <b>≈${fmt(after)}</b> โทเคน (เหลือ ${Math.round(after / Math.max(1, before) * 100)}%) · แก้ต่อในกล่องนี้ได้ เนื้อหาเดิมจะเก็บสำรองไว้ในเบราว์เซอร์`,
-        value: text, ok: 'ใช้เนื้อหานี้',
+        text: `≈${fmt(before)} → <b>≈${fmt(after)}</b> โทเคน (เหลือ ${Math.round(after / Math.max(1, before) * 100)}%) · แก้ต่อในกล่องนี้ได้ เนื้อหาเดิมจะเก็บสำรองไว้ในเบราว์เซอร์${warnHtml}`,
+        value: res.text, ok: 'ใช้เนื้อหานี้',
     });
     if (edited === null) return;
     try { await backupPut(`entry:${k}`, { comment: e.comment, content: e.content }); hasBackup.set(k, true); } catch { /* no IndexedDB */ }

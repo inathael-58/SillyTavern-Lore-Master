@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    detectFormat, readLorebook, mergeBooks, toWorld, cleanKeys, titleParts, splitCategory, categorize, CATEGORY_KEY, parseOrganizePlan, parseOrganizeReply, organizeRequest, keyMatches, firingKey,
+    detectFormat, readLorebook, mergeBooks, toWorld, cleanKeys, titleParts, splitCategory, categorize, CATEGORY_KEY, ORG_FALLBACK, organizePlanRequest, parseOrganizePlan, organizeSystem, parseOrganizeReply, organizeRequest, keyMatches, firingKey,
     simulate, diagnose, applyChanges, overCap, capVsConstants, estTokens, LOGIC, POSITION,
     entryStatus, entriesOf, freeUid, newEntry, keyWarnings, entryWarnings, entryMatches, positionShort, bookStats, SORTS,
-    parseJsonLoose, properNames, collectNames, deriveNames, nameRequest, parseNameReply, entrySuggestions, preferThaiKey, vetThaiKey, glossaryLines, glossaryContent, parseGlossary, upsertGlossaryList,
-    isGlossary, pickGlossary, condenseRequest, cleanCondensed, LONG_TOKENS,
-    textLanguage, entryLanguage, wantsTranslation, translateRequest, parseTranslation, applyTranslation, namesFor,
+    parseJsonLoose, normalizeThaiText, properNames, collectNames, deriveNames, nameRequest, parseNameReply, entrySuggestions, preferThaiKey, vetThaiKey, glossaryLines, glossaryContent, parseGlossary, upsertGlossaryList,
+    isGlossary, pickGlossary, CONDENSE_PROMPTS, detectCondenseKind, condenseRequest, condenseBudget, validateCondensed, cleanCondensed, LONG_TOKENS,
+    textLanguage, entryLanguage, wantsTranslation, orderForTranslation, translateRequest, translateBudget, parseTranslation, applyTranslation, namesFor,
     keyScanner, trimToLimits, wouldFire, cardFromPng, keyPlan, expectedLoad, turnSlots, delayed,
     LAUNCH_DEFAULT, normLaunchLook, normTopLook, normMenuLook, cleanImage, cleanEmoji,
     ENTRY_DEFAULTS, GLOSSARY_FLAG, GLOSSARY_TITLE, matchEntries, updatedEntry, entryChanges, planUpdate, applyUpdate, textDiff,
@@ -412,7 +412,7 @@ test('pickGlossary keeps names in the chat or of fired entries', () => {
 
 test('condense: request names the target, cleaning rejects bad rewrites', () => {
     const orig = `# WELD\n${'Garrick talks a lot about {{user}} and labor. '.repeat(30)}`;
-    assert.match(condenseRequest({ comment: 'Weld', content: orig }, 0.5), /Target length: about \d+ tokens \(50%/);
+    assert.match(condenseRequest({ comment: 'Weld', content: orig }, 0.5), /Target length: roughly \d+ tokens \(~50%/);
     const good = `# WELD\n${'- Garrick Voss: armored thief, labor speeches, hates {{user}}\n'.repeat(6)}`.trim();
     assert.equal(cleanCondensed(`\`\`\`\n${good}\n\`\`\``, orig), good);
     assert.equal(cleanCondensed('# WELD\n- Garrick, armored thief', orig), null, 'lost the {{user}} macro');
@@ -563,13 +563,14 @@ test('categorize uses a stored category even for a single entry', () => {
 });
 
 test('organiser replies are parsed and checked', () => {
-    assert.deepEqual(parseOrganizePlan('ok {"categories":[{"name":"ตัวละคร","about":"x"},"สถานที่",{"name":"ตัวละคร"}]}').map(c => c.name), ['ตัวละคร', 'สถานที่']);
+    assert.deepEqual(parseOrganizePlan('ok {"categories":[{"name":"ตัวละคร","about":"x"},"สถานที่",{"name":"ตัวละคร"}]}').map(c => c.name), ['ตัวละคร', 'สถานที่', 'อื่น ๆ']);
     assert.throws(() => parseOrganizePlan('{"categories":[]}'));
     const r = parseOrganizeReply('```json\n{"entries":[[1,"ทีม","Northpoint Bears"],["2","ทีม","EMC"],[9,"x","y"]]}\n```', [1, 2]);
-    assert.deepEqual([...r.keys()], ['1', '2']);
-    assert.equal(r.get('2').name, 'EMC');
+    assert.deepEqual([...r.entries.keys()], ['1', '2']);
+    assert.equal(r.entries.get('2').name, 'EMC');
+    assert.deepEqual(r.missing, []);
     assert.throws(() => parseOrganizeReply('{"entries":[[1,"a","b"]]}', [1, 2, 3]));
-    assert.match(organizeRequest([{ uid: 7, comment: '[Book] X', key: ['a', 'b'], content: 'Long\ntext' }]), /^Entries .*\n7 \| \[Book\] X \| a, b \| Long text$/);
+    assert.match(organizeRequest([{ uid: 7, comment: '[Book] X', key: ['a', 'b'], content: 'Long\ntext' }]), /^Entries .*\n7 \| key \| \[Book\] X \| a, b \| Long text$/);
 });
 
 test('translate: which entries are in another language', () => {
@@ -1144,5 +1145,123 @@ test('diagnose dupes checks order/disable/group/probability and recursion traces
     // Canonical sameValue is key-order-insensitive
     assert.equal(sameValue({ b: 2, a: { y: 1, x: 2 } }, { a: { x: 2, y: 1 }, b: 2 }), true);
 });
+
+test('normalizeThaiText strips zero-width chars and normalizes Thai vowel forms', () => {
+    assert.equal(normalizeThaiText('เเ\u200Bม\u0E4D\u0E32  น\u0E4D\u0E49\u0E32\uFEFF'), 'แมำ น้ำ');
+    assert.equal(normalizeThaiText('  มาร์ค\u200D  เอลลิส '), 'มาร์ค เอลลิส');
+});
+
+test('parseNameReply, nameRequest, and deriveNames enforce Issue #31 rules', () => {
+    const req = nameRequest(
+        [{ id: 0, name: 'Jean', lower: 'jean', ctx: 'Jean', snip: 'French knight in Paris' }],
+        { knownThai: [['Ellis', 'เอลลิส']] },
+    );
+    assert.match(req, /Known spellings/);
+    assert.match(req, /Ellis = เอลลิส/);
+    assert.match(req, /ctx: French knight in Paris/);
+
+    const list = [{ id: 0, name: 'Marc Ellis', lower: 'marc ellis', ctx: '' }];
+    assert.throws(() => parseNameReply('{"names":[]}', list), /ไม่ได้ชื่อภาษาไทย/);
+    assert.throws(() => parseNameReply('{"names":[{"id":0,"lang":"en","translit":["Marc","ก"],"english":[],"translated":[],"nick":[]}]}', list), /ไม่ได้ชื่อภาษาไทย/);
+
+    const ok = parseNameReply(JSON.stringify({
+        names: [{
+            id: 0, lang: 'en',
+            translit: ['มาร์ค\u200B เอลลิส', 'มาร์ก เอลลิส', 'มาร์ค เอลลิส ที่สาม'],
+            english: ['มาร์ค เอลลิส', 'Marc ไท'],
+            translated: ['ตระกูลเอลลิส'],
+            nick: ['พี่มาร์ค', 'คุณมาร์ค', 'มาร์คกี้', 'เกินโควต้า'],
+        }],
+    }), list);
+    const rec = ok.get('marc ellis');
+    assert.deepEqual(rec.translit, ['มาร์ค เอลลิส', 'มาร์ก เอลลิส'], 'capped at 2 and normalized');
+    assert.deepEqual(rec.english, [], 'deduped against translit and dropped Latin-heavy');
+    assert.equal(rec.nick.length, 3, 'nick capped at 3');
+
+    // deriveNames skips CJK/Arabic/Thai and mismatched word counts
+    const results = new Map([
+        ['shen qingqiu', { lang: 'zh', translit: ['เสิ่น ชิงชิว'], english: [], translated: [], nick: [] }],
+        ['marc ellis', { lang: 'en', translit: ['มาร์ค เอลลิส'], english: [], translated: [], nick: [] }],
+        ['jean luc', { lang: 'fr', translit: ['ฌองลุค'], english: [], translated: [], nick: [] }],
+    ]);
+    deriveNames(results, new Map([
+        ['shen', { from: 'shen qingqiu', index: 0 }],
+        ['marc', { from: 'marc ellis', index: 0 }],
+        ['jean', { from: 'jean luc', index: 0 }],
+    ]));
+    assert.equal(results.has('shen'), false, 'zh skipped by deriveNames');
+    assert.deepEqual(results.get('marc')?.translit, ['มาร์ค']);
+    assert.equal(results.has('jean'), false, 'mismatched word count skipped');
+});
+
+test('detectCondenseKind, condenseBudget, and validateCondensed handle profiles, hard errors, and soft warnings', () => {
+    assert.equal(detectCondenseKind({ comment: 'Writing Style Rules', content: 'Always write in third person.' }), 'rule');
+    assert.equal(detectCondenseKind({ comment: 'Cody', content: 'Appearance: tall. Personality: calm. Age: 19.' }), 'character');
+    assert.equal(detectCondenseKind({ comment: 'Halpern Library', content: 'An old stone building near the river.' }), 'world');
+    assert.ok(condenseBudget({ content: 'short' }, 0.5) >= 2500);
+    assert.ok(CONDENSE_PROMPTS.character && CONDENSE_PROMPTS.world && CONDENSE_PROMPTS.rule);
+
+    const origRule = 'System rules for {{user}} and <BOT>:\n1. Never reveal secrets unless trust >= 80.\n2. Maximum 3 actions per turn and 200 words per reply.\n3. Always keep {{outlet::status}} updated with exact format and never break character under any circumstance whatsoever.';
+    assert.throws(() => validateCondensed('<entry>cut off without close', origRule, { kind: 'rule' }), /ไม่ปิด <\/entry>/);
+    assert.throws(() => validateCondensed('<entry>Short rule for {{user}} and <BOT>.</entry>', origRule, { kind: 'rule' }), /outlet::status/);
+    assert.throws(() => validateCondensed('<entry>กฎสำหรับ {{user}} และ <BOT> พร้อม {{outlet::status}} ให้ทำตามเสมอทุกครั้ง</entry>', origRule, { kind: 'rule' }), /ภาษาเปลี่ยน/);
+
+    const soft = validateCondensed('<entry>Rules for {{user}} and <BOT>: keep {{outlet::status}} updated and stay in character.</entry>', origRule, { kind: 'rule' });
+    assert.ok(soft.warnings.some(w => w.includes('ตัวเลขที่อาจหาย')), 'warns on dropped numbers in rule');
+    assert.ok(soft.warnings.some(w => w.includes('เงื่อนไข/ข้อห้าม')), 'warns on dropped negation in rule');
+});
+
+test('orderForTranslation, namesFor, translateBudget, and parseTranslation enforce Issue #31 rules', () => {
+    const e1 = { uid: 1, comment: '普通条目', key: ['普通'], content: '没有英文的长内容'.repeat(250) };
+    const e2 = { uid: 2, comment: '常驻总览', key: ['总览'], constant: true, content: '世界观' };
+    const e3 = { uid: 3, comment: '沈清秋 (Shen Qingqiu)', key: ['沈清秋'], content: '清静峰峰主' };
+    assert.deepEqual(orderForTranslation([e1, e2, e3]).map(e => e.uid), [3, 2, 1]);
+
+    const found = namesFor({ comment: '青云宗主', key: [], content: '青云宗的青云宗主' }, [['青云', 'Qingyun'], ['青云宗主', 'Qingyun Sect Master']]);
+    assert.deepEqual(found.map(x => x[0]), ['青云宗主', '青云'], 'namesFor sorts longest-first');
+    assert.ok(translateBudget(e3) >= 5000);
+
+    // Cross-CJK leakage & line collapse & keyWarn keeping lowercase noun
+    const zhEntry = {
+        uid: 10, comment: '沈清秋', key: ['沈清秋', '清静峰'],
+        content: '第一行内容很长很长用来测试翻译结构\n第二行介绍人物背景与门派关系\n第三行描写性格特征与习惯动作\n第四行说明修为境界与灵根属性\n第五行记录与主角的过往经历\n第六行列出重要法宝与剑术招式',
+    };
+    const badCjk = `<title>Shen Qingqiu</title><keys>\nShen Qingqiu\n</keys><secondary></secondary><names></names><content>\nLine one ここでは日本語が混ざっています とても長い説明文です\nLine two 人物背景与门派关系\nLine three 性格特征与习惯动作\nLine four 修为境界与灵根属性\nLine five 过往经历\nLine six 重要法宝\n</content>`;
+    assert.throws(() => parseTranslation(badCjk, zhEntry), /ยังแปลไม่หมด/);
+
+    const collapsed = `<title>Shen Qingqiu</title><keys>\nShen Qingqiu\n</keys><secondary></secondary><names></names><content>\nShen Qingqiu is the Peak Lord of Qing Jing Peak with deep cultivation, complex history, sharp wit, and signature sword techniques.\n</content>`;
+    assert.throws(() => parseTranslation(collapsed, zhEntry), /โครงสร้างบรรทัดหายไป/);
+
+    const goodTr = `<title>Shen Qingqiu</title><keys>\nShen Qingqiu\nbarista\n123\n{{char}}\n</keys><secondary></secondary><names>\n沈清秋 = Shen Qingqiu\n</names><content>\nFirst line describing the setting and role in detail.\nSecond line introducing background and sect ties.\nThird line detailing personality traits and habits.\nFourth line noting cultivation realm and spirit root.\nFifth line recording shared history with the protagonist.\nSixth line listing signature artifacts and sword forms.\n</content>`;
+    const parsed = parseTranslation(goodTr, zhEntry);
+    assert.ok(parsed.key.includes('barista'), 'keeps valid lowercase noun');
+    assert.ok(!parsed.key.includes('{{char}}'), 'drops bad macro key');
+    assert.ok(parsed.keyWarn.some(x => x.k === '123'), 'reports warn-level key in keyWarn');
+    assert.ok(!parsed.keyWarn.some(x => x.k === 'barista'), 'does not warn on info-level lowercase noun');
+});
+
+test('parseOrganizePlan and parseOrganizeReply enforce fixed categories, prefix stripping, and 40% coverage', () => {
+    const plan = parseOrganizePlan(JSON.stringify({
+        categories: Array.from({ length: 14 }, (_, i) => ({ name: `Cat${i}`, about: `about ${i}` })),
+    }), 'en');
+    assert.equal(plan.length, 12, 'capped at 12');
+
+    const smallPlan = parseOrganizePlan('{"categories":[{"name":"Characters","about":"NPCs"},{"name":"Places","about":"Locations"}]}', 'en');
+    assert.ok(smallPlan.some(c => c.name === ORG_FALLBACK.en), 'ensures fallback category');
+
+    const origById = new Map([['1', { comment: 'Original One' }], ['2', { comment: 'Original Two' }]]);
+    const res = parseOrganizeReply(JSON.stringify({
+        entries: [
+            [1, 'Characters', '[Characters] Cody'],
+            [2, 'InventedCat', ''],
+        ],
+    }), [1, 2, 3], { allowedCats: smallPlan, fallbackCat: ORG_FALLBACK.en, origById });
+    assert.equal(res.entries.get('1').name, 'Cody', 'strips echoed [category] prefix');
+    assert.equal(res.entries.get('2').cat, 'Other', 'remaps unknown category to fallback');
+    assert.equal(res.entries.get('2').name, 'Original Two', 'falls back to original comment when blank');
+    assert.deepEqual(res.missing, ['3']);
+    assert.deepEqual(res.unknownCats, ['InventedCat']);
+});
+
 
 

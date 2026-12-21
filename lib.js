@@ -149,61 +149,149 @@ export function categorize(entries, min = 2) {
 
 // ---------------------------------------------------------------- AI organiser: categories and tidy titles
 
-const ORG_LANG = { th: 'Thai', en: 'English' };
+export const ORG_LANG = { th: 'Thai', en: 'English' };
+export const ORG_FALLBACK = { th: 'อื่น ๆ', en: 'Other' };
 const oneLine = (t, n) => String(t ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
 
-export const organizePlanSystem = lang => `You organise a roleplay lorebook (SillyTavern World Info) so a person can browse hundreds of entries on a phone. You get every entry's id, title and first keywords. Choose the categories.
+function bodySnippet(entry, maxLen) {
+    const raw = String(entry?.content ?? '').trim();
+    if (!raw) return '';
+    const title = String(entry?.comment ?? '').trim().toLowerCase();
+    const lines = raw.split('\n').map(l => l.trim()).filter(Boolean);
+    const start = lines.length > 1 && lines[0].replace(/^#+\s*/, '').toLowerCase() === title ? 1 : 0;
+    return oneLine(lines.slice(start).join(' '), maxLen);
+}
+
+function statusTag(e) {
+    if (e.disable) return 'off';
+    if (e.constant) return 'const';
+    if (Number(e.position) === 4) return `@D${e.depth ?? 4}`;
+    return 'key';
+}
+
+export const organizePlanSystem = lang => `You design categories for a SillyTavern roleplay lorebook so a user can browse hundreds of entries easily on a phone.
+Input: one line per entry as "id | status | title | keywords | snippet" (status: key, const, off, @D#).
+
 Rules:
-- 4 to 12 categories, each 1-3 words, about the kind of thing an entry describes (for example: characters, places, organisations or teams, items, events, history, relationships, rules of the world, writing instructions). Pick what this book actually contains. Split a big kind (for example many characters) only where it splits naturally (by team, family, faction).
-- Every entry must fit one category. Avoid a catch-all; if one is needed, keep it small.
-- Category names in ${ORG_LANG[lang] ?? 'Thai'}.
-Keep any thinking brief. Answer with JSON only: {"categories":[{"name":"...","about":"one short line: what goes here"}]}`;
+- Design 4 to 10 clear, non-overlapping categories (1-3 words each) tailored to what this book actually contains (e.g., characters, factions/sects, locations, items/artifacts, events/history, rules/system, relationships).
+- Split a large group (e.g., many characters) only along natural lines (team, faction, family, arc).
+- Do NOT create duplicate or bilingual-redundant categories (never both "สถานที่" and "Locations").
+- Write a crisp 1-line "about" definition for every category so later sorting batches stay consistent.
+- Category names MUST be in ${ORG_LANG[lang] ?? 'Thai'}.
+Keep any thinking brief. Answer with JSON only: {"categories":[{"name":"...","about":"short rule: what goes here"}]}`;
 
 export function organizePlanRequest(entries) {
-    return `Entries (id | title | keywords):\n${entries.map(e => `${e.uid} | ${oneLine(e.comment, 80) || '(no title)'} | ${(e.key ?? []).slice(0, 3).map(k => oneLine(k, 30)).join(', ')}`).join('\n')}`;
+    const snipLen = entries.length <= 150 ? 80 : entries.length <= 350 ? 45 : 0;
+    const rows = entries.map(e => {
+        const base = `${e.uid} | ${statusTag(e)} | ${oneLine(e.comment, 80) || '(no title)'} | ${(e.key ?? []).slice(0, 3).map(k => oneLine(k, 28)).join(', ')}`;
+        if (!snipLen) return base;
+        const vague = !e.comment || /^(\d+|note|rule|system|entry|info)/i.test(String(e.comment).trim());
+        const sn = bodySnippet(e, vague ? Math.max(snipLen, 90) : snipLen);
+        return sn ? `${base} | ${sn}` : base;
+    });
+    return `Entries (id | status | title | keywords${snipLen ? ' | snippet' : ''}):\n${rows.join('\n')}`;
 }
 
-export function parseOrganizePlan(text) {
+const cleanCatName = s => oneLine(String(s ?? '').replace(/^[[【〔(（]+|[\]】〕)）]+$/g, ''), 40);
+
+export function parseOrganizePlan(text, lang = 'th') {
     const j = parseJsonLoose(text);
-    const cats = (Array.isArray(j?.categories) ? j.categories : [])
-        .map(c => (typeof c === 'string' ? { name: c, about: '' } : { name: oneLine(c?.name, 40), about: oneLine(c?.about, 120) }))
-        .filter(c => c.name);
+    const raw = Array.isArray(j?.categories) ? j.categories : [];
     const seen = new Set();
-    const out = cats.filter(c => !seen.has(c.name.toLowerCase()) && seen.add(c.name.toLowerCase()));
-    if (out.length < 2) throw new Error('AI ไม่ได้ให้รายชื่อหมวดมา');
-    return out.slice(0, 16);
+    const out = [];
+    for (const c of raw) {
+        const name = cleanCatName(typeof c === 'string' ? c : c?.name);
+        const about = typeof c === 'string' ? '' : oneLine(c?.about, 140);
+        if (!name) continue;
+        const key = name.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ name, about });
+    }
+    if (out.length < 2) throw new Error('AI ไม่ได้ให้รายชื่อหมวดมาอย่างน้อย 2 หมวด');
+    const fallback = ORG_FALLBACK[lang] ?? 'Other';
+    if (!seen.has(fallback.toLowerCase())) {
+        out.push({ name: fallback, about: lang === 'th' ? 'เอนทรีที่ไม่เข้าหมวดข้างบน' : 'Entries that do not fit above' });
+    }
+    return out.slice(0, 12);
 }
 
-export const organizeSystem = (lang, cats) => `You sort roleplay lorebook entries into categories and give each entry a short, tidy title.
-Categories (use these names exactly; add a new one only if an entry fits none, named in ${ORG_LANG[lang] ?? 'Thai'}):
-${cats.map(c => `- ${c.name}${c.about ? `: ${c.about}` : ''}`).join('\n')}
+export const organizeSystem = (lang, cats) => {
+    const fallback = ORG_FALLBACK[lang] ?? 'Other';
+    const hasFallback = cats.some(c => c.name.toLowerCase() === fallback.toLowerCase());
+    const catList = [
+        ...cats.map(c => `- ${c.name}${c.about ? `: ${c.about}` : ''}`),
+        ...(hasFallback ? [] : [`- ${fallback}: entries that do not fit any category above`]),
+    ].join('\n');
+
+    return `You sort SillyTavern lorebook entries into fixed categories and give each a short, clean title.
+
+Allowed categories (copy the name EXACTLY — do NOT invent new categories or translate them):
+${catList}
+
 Title rules:
-- 1-6 words, at most 40 characters: the name of the person, place or thing the entry is about. Not a sentence.
-- Keep the language and spelling the entry uses for names. Never translate a proper noun.
-- Drop book or file names in brackets, things like "_SillyTavern", "Lorebook", ".json", "v2", underscores (use spaces), emoji, numbering like "01.", and the category word itself (the category is shown separately).
-- Several entries about one subject: "Subject – aspect" with an en dash, for example "Cody – Childhood".
-- If the title is already short and clear, return it unchanged. If it is empty or meaningless, name it from the text.
+- 1-6 words, max 40 characters: the clear subject name, not a sentence.
+- Keep proper nouns in their original language and spelling — NEVER translate proper nouns.
+- Remove file/book boilerplate in brackets (e.g. "[Long Book Name]", "_SillyTavern", "Lorebook", ".json", "v2"), leading emoji, underscores (replace with spaces), and redundant category prefixes.
+- Keep meaningful disambiguating numbers/parts (e.g. "Arc 1", "Phase II", "Part 2"); drop meaningless import numbering like "01." or "#04".
+- When multiple entries cover one subject: "Subject – aspect" with an en dash (e.g. "Cody – Childhood").
+- If the title is already short and clear, keep it unchanged. If blank or meaningless, derive it from the text.
 - English titles in Title Case.
-Keep any thinking brief. Answer with JSON only: {"entries":[[id,"category","title"], ...]} with one item for every id you were given.`;
+
+Every input id must appear once.
+Keep any thinking brief. Answer with JSON only: {"entries":[[id,"category","title"], ...]}`;
+};
 
 export function organizeRequest(entries) {
-    return `Entries (id | title | keywords | start of text):\n${entries.map(e => `${e.uid} | ${oneLine(e.comment, 100) || '(no title)'} | ${(e.key ?? []).slice(0, 4).map(k => oneLine(k, 30)).join(', ')} | ${oneLine(e.content, 160)}`).join('\n')}`;
+    return `Entries (id | status | title | keywords | start of text):\n${entries.map(e =>
+        `${e.uid} | ${statusTag(e)} | ${oneLine(e.comment, 100) || '(no title)'} | ${(e.key ?? []).slice(0, 4).map(k => oneLine(k, 28)).join(', ')} | ${bodySnippet(e, 240)}`
+    ).join('\n')}`;
 }
 
-/** Map(String(uid) → { cat, name }). Throws when the answer covers too few of the ids (the next API is tried). */
-export function parseOrganizeReply(text, ids) {
+/**
+ * Parse the organiser's sorting reply.
+ * Returns { entries: Map<string, { cat, name }>, missing: string[], unknownCats: string[] }.
+ * Throws only when coverage falls below 40% so callers can retry missing IDs without discarding valid work.
+ */
+export function parseOrganizeReply(text, ids, { allowedCats = [], fallbackCat = 'อื่น ๆ', origById = null } = {}) {
     const j = parseJsonLoose(text);
+    if (!Array.isArray(j?.entries)) throw new Error('คำตอบไม่มีรายการ entries');
+
     const want = new Set([...ids].map(String));
-    const out = new Map();
-    for (const it of Array.isArray(j?.entries) ? j.entries : []) {
-        const [id, cat, name] = Array.isArray(it) ? it : [it?.id, it?.category ?? it?.cat, it?.title ?? it?.name];
-        const k = String(id);
-        const c = oneLine(cat, 40);
-        if (!want.has(k) || !c) continue;
-        out.set(k, { cat: c, name: oneLine(name, 60) });
+    const catMap = new Map(allowedCats.map(c => {
+        const n = typeof c === 'string' ? c : c.name;
+        return [n.toLowerCase(), n];
+    }));
+    const entries = new Map();
+    const unknownCats = new Set();
+
+    for (const it of j.entries) {
+        const [id, rawCat, rawName] = Array.isArray(it)
+            ? it
+            : [it?.id, it?.category ?? it?.cat, it?.title ?? it?.name];
+        const k = String(id ?? '');
+        if (!want.has(k) || entries.has(k)) continue;
+
+        const cleanedCat = cleanCatName(rawCat);
+        let cat = catMap.size ? catMap.get(cleanedCat.toLowerCase()) : cleanedCat;
+        if (!cat) {
+            if (cleanedCat) unknownCats.add(cleanedCat);
+            cat = catMap.get(fallbackCat.toLowerCase()) ?? fallbackCat;
+        }
+
+        let name = oneLine(rawName, 60);
+        const catEsc = cat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        name = name.replace(new RegExp(`^[[【〔(（]${catEsc}[\\]】〕)）]\\s*`, 'i'), '').trim();
+        if (!name && origById?.has(k)) name = oneLine(origById.get(k)?.comment, 60);
+
+        entries.set(k, { cat, name });
     }
-    if (out.size < Math.ceil(want.size * 0.7)) throw new Error(`AI ตอบมาแค่ ${out.size} จาก ${want.size} เอนทรี`);
-    return out;
+
+    const missing = [...want].filter(id => !entries.has(id));
+    if (entries.size < Math.max(1, Math.ceil(want.size * 0.4))) {
+        throw new Error(`AI ตอบมาแค่ ${entries.size} จาก ${want.size} เอนทรี`);
+    }
+    return { entries, missing, unknownCats: [...unknownCats] };
 }
 
 /** Main name of an entry, normalised for comparing. */
@@ -1262,20 +1350,39 @@ export function parseJsonLoose(text) {
     }
 }
 
-export const NAME_SYSTEM = `You turn names from a roleplay lorebook into Thai keywords. A lorebook entry is inserted into the prompt when one of its keywords appears in the chat; the chat is written in Thai, so the Thai spellings matter.
+/** Strip zero-width chars and normalize common Thai typing variants (เเ→แ, ํา→ำ, ํ้า→้ำ). */
+export function normalizeThaiText(s) {
+    return String(s ?? '')
+        .normalize('NFC')
+        .replace(/[\u200B-\u200D\u2060\uFEFF]/g, '')
+        .replace(/เเ/g, 'แ')
+        .replace(/\u0E4D([\u0E48-\u0E4B]?)\u0E32/g, '$1\u0E33')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
 
-Input: one name per line as "<id>. <name>", optionally followed by "  (in: <entry title>)" and a "context:" line.
+const isSingleThaiClusterSpam = s =>
+    !THAI.test(s) || [...s.replace(/[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]/g, '')].length < 2;
 
-Return ONLY JSON in this shape:
-{"names":[{"id":0,"lang":"de","translit":["..."],"english":["..."],"translated":["..."],"nick":["..."]}]}
+export const NAME_SYSTEM = `You localize proper names from a roleplay lorebook into Thai keywords for SillyTavern.
+Chat messages are written in Thai, so English keywords will not trigger unless Thai spellings exist.
 
-- lang: ISO 639-1 code of the language the name comes from (en, ja, de, fr, it, es, ru, zh, ko, …). Judge from the name itself, not from the language of the text.
-- translit: the Thai transliteration of how the name is pronounced in its origin language, following the Royal Institute of Thailand's rules for that language. If a famous name has a different spelling that is far more common in Thai, put that first. At most 2. Keep one space between the words of a multi-word name, word for word ("Marc Ellis" → "มาร์ก เอลลิส").
-- english: the Thai spelling of the English pronunciation, only when it differs from translit (Michelangelo → translit ["มีเกลันเจโล"], english ["ไมเคิล แองเจโล"]). Otherwise [].
-- translated: for descriptive names of places, organizations, teams, items and titles, the Thai translation ("Halpern Library" → "ห้องสมุดฮาลเพิร์น"). [] for people.
-- nick: only when a context line is given: Thai nicknames or ways others address them that appear in the context. Otherwise [].
-- Never output a lone ordinary Thai word of one or two syllables (ยา, หมี, ทีม); Thai has no spaces, so it would match inside other words.
-- Every id must appear exactly once. No explanations, no markdown.`;
+Input format:
+- Optional "Known spellings" lines: "English = Thai" already used in this book (match family names, clans, and titles consistently).
+- Numbered names: "<id>. <name>" with optional "(in: <entry title>)" and short "ctx:" excerpt.
+
+Return ONLY valid JSON:
+{"names":[{"id":0,"lang":"en","translit":["..."],"english":["..."],"translated":["..."],"nick":[]}]}
+
+Rules:
+- lang: ISO 639-1 code of the name's origin language (en, ja, zh, ko, fr, de, it, es, ru, ...). Judge from the name AND ctx if given.
+- translit: 1-2 Thai spellings most commonly used in Thai fiction/chat first (e.g. "มาร์ค", "โคลอี้"). If formal Royal Institute spelling differs meaningfully and is also used, include it second (e.g. "มาร์ก"). Keep ONE space between words matching the input word count ("Marc Ellis" -> "มาร์ค เอลลิส") so first/last names split cleanly.
+- english: Thai spelling of the English pronunciation ONLY when origin is non-English AND English reading differs (Michelangelo -> translit ["มีเกลันเจโล"], english ["ไมเคิล แองเจโล"]). Otherwise [].
+- translated: 1-2 natural Thai translations ONLY for descriptive places, organizations, teams, sects, techniques, or items ("Halpern Library" -> "ห้องสมุดฮาลเพิร์น"). [] for people.
+- nick: up to 3 Thai nicknames/aliases that appear in or clearly follow from "ctx:". Leave [] if no ctx or none apply.
+- Never output standalone ordinary Thai words of 1-2 syllables (ยา, ทีม, หมี, กา, พี่): Thai has no spaces, so they trigger inside unrelated words.
+- Never repeat Latin-only strings, emojis, or zero-width characters. Every input id must appear once.
+Keep any thinking brief. Output JSON only — no markdown, no commentary.`;
 
 export const LANG_LABEL = { en: 'อังกฤษ', ja: 'ญี่ปุ่น', de: 'เยอรมัน', fr: 'ฝรั่งเศส', it: 'อิตาลี', es: 'สเปน', pt: 'โปรตุเกส', ru: 'รัสเซีย', zh: 'จีน', ko: 'เกาหลี', nl: 'ดัตช์', ar: 'อาหรับ', la: 'ละติน', el: 'กรีก', sv: 'สวีเดน', pl: 'โปแลนด์', th: 'ไทย' };
 
@@ -1346,42 +1453,81 @@ export function collectNames(entries) {
 
 /** Fill in one-word names from the answer for the longer name they belong to ("มาร์ก เอลลิส" → "มาร์ก"). */
 export function deriveNames(results, derived) {
+    const NO_DERIVE_LANGS = new Set(['zh', 'ja', 'ko', 'ar', 'th']);
     for (const [lower, { from, index }] of derived) {
         if (results.has(lower)) continue;
         const p = results.get(from);
-        if (!p) continue;
+        if (!p || NO_DERIVE_LANGS.has(p.lang)) continue;
         const words = from.split(/\s+/).length;
-        const part = list => list.map(t => t.split(/\s+/)).filter(w => w.length === words).map(w => w[index]).filter(t => THAI.test(t) && [...t].length > 1);
-        const rec = { lang: p.lang, translit: [...new Set(part(p.translit))], english: [...new Set(part(p.english))].filter(t => !part(p.translit).includes(t)), translated: [], nick: [] };
-        if (rec.translit.length || rec.english.length) results.set(lower, rec);
+        const part = list => list
+            .map(t => normalizeThaiText(t).split(/\s+/))
+            .filter(w => w.length === words)
+            .map(w => w[index])
+            .filter(t => t && !isSingleThaiClusterSpam(t));
+        const translit = [...new Set(part(p.translit))];
+        const english = [...new Set(part(p.english))].filter(t => !translit.includes(t));
+        if (translit.length || english.length) {
+            results.set(lower, { lang: p.lang, translit, english, translated: [], nick: [] });
+        }
     }
     return results;
 }
 
-/** The user message: one name per line, with the entry it comes from; `context` adds a content excerpt. */
-export function nameRequest(list, { context = '' } = {}) {
-    const lines = list.map((n, i) => `${i}. ${n.name}${n.ctx && n.ctx.toLowerCase() !== n.lower ? `  (in: ${n.ctx})` : ''}`);
-    if (context) lines.push(`context: ${String(context).replace(/\s+/g, ' ').slice(0, 700)}`);
-    return lines.join('\n');
+/** Build user message with optional book glossary and short per-name context. */
+export function nameRequest(list, { context = '', knownThai = [] } = {}) {
+    const head = knownThai.length
+        ? `Known spellings (stay consistent with these):\n${knownThai.slice(0, 80).map(([en, th]) => `${en} = ${th}`).join('\n')}\n\n`
+        : '';
+    const lines = list.map((n, i) => {
+        const inTitle = n.ctx && n.ctx.toLowerCase() !== n.lower ? `  (in: ${n.ctx})` : '';
+        const snip = n.snip ? `  ctx: ${String(n.snip).replace(/\s+/g, ' ').trim().slice(0, 120)}` : '';
+        return `${i}. ${n.name}${inTitle}${snip}`;
+    });
+    if (context) lines.push(`context: ${String(context).replace(/\s+/g, ' ').trim().slice(0, 700)}`);
+    return `${head}${lines.join('\n')}`;
 }
 
 /**
  * The model's answer → Map lower-case name → { lang, translit, english, translated, nick }.
- * Ids are positions in `list`. Only Thai strings are kept.
+ * Ids are positions in `list`. Normalizes Thai, rejects Latin-heavy/spam values, and throws if 0 valid entries.
  */
 export function parseNameReply(text, list) {
     const json = parseJsonLoose(text);
-    const rows = Array.isArray(json) ? json : json.names;
+    const rows = Array.isArray(json) ? json : json?.names;
     if (!Array.isArray(rows)) throw new Error('คำตอบไม่มีรายการ names');
+
+    const latinLetters = s => (String(s).match(/[A-Za-z]/g) ?? []).length;
+    const thaiLetters = s => (String(s).match(/[\u0E00-\u0E7F]/g) ?? []).length;
+
+    const cleanArr = (arr, max, seen) => cleanKeys(Array.isArray(arr) ? arr : typeof arr === 'string' ? [arr] : [])
+        .map(normalizeThaiText)
+        .filter(k => {
+            if (!k || isSingleThaiClusterSpam(k)) return false;
+            if (latinLetters(k) > 0 && latinLetters(k) >= thaiLetters(k)) return false;
+            const lk = k.toLowerCase();
+            if (seen.has(lk)) return false;
+            seen.add(lk);
+            return true;
+        })
+        .slice(0, max);
+
     const out = new Map();
     for (const r of rows) {
-        const n = list[Number(r?.id)];
+        const idx = Number(r?.id);
+        const n = Number.isInteger(idx) ? list[idx] : null;
         if (!n) continue;
-        const pick = arr => cleanKeys(Array.isArray(arr) ? arr : typeof arr === 'string' ? [arr] : []).filter(k => THAI.test(k));
-        const rec = { lang: String(r.lang ?? '').toLowerCase().slice(0, 5), translit: pick(r.translit), english: pick(r.english), translated: pick(r.translated), nick: pick(r.nick) };
-        rec.english = rec.english.filter(k => !rec.translit.includes(k));
-        if (rec.translit.length + rec.english.length + rec.translated.length + rec.nick.length) out.set(n.lower, rec);
+        const seen = new Set();
+        const langRaw = String(r.lang ?? '').toLowerCase().trim();
+        const lang = /^[a-z]{2,3}(?:-[a-z]{2,4})?$/.test(langRaw) ? langRaw : '';
+        const translit = cleanArr(r.translit, 2, seen);
+        const english = cleanArr(r.english, 2, seen);
+        const translated = cleanArr(r.translated, 2, seen);
+        const nick = cleanArr(r.nick, 3, seen);
+        if (translit.length + english.length + translated.length + nick.length) {
+            out.set(n.lower, { lang, translit, english, translated, nick });
+        }
     }
+    if (!out.size) throw new Error('ไม่ได้ชื่อภาษาไทยที่ใช้ได้กลับมาเลย');
     return out;
 }
 
@@ -1537,23 +1683,118 @@ export function pickGlossary(lines, { text = '', activated = [] } = {}) {
 
 // ---------------------------------------------------------------- AI: condense long entries
 
-export const CONDENSE_SYSTEM = `You shorten lorebook entries for roleplay. Rewrite the entry so it is much shorter but keeps every fact the story needs: names, ages, roles, relationships, appearance details, abilities and limits, rules, secrets, history that matters, and how characters treat each other.
-Remove flowery narration, jokes, rhetorical asides, repetition and filler words. Use terse bullet points under short headings (keep the original headings if there are any).
-Keep the original language — do not translate. Keep macros such as {{char}} and {{user}} exactly as written.
-Output only the rewritten entry, nothing else.`;
-export function condenseRequest(entry, ratio = 0.5) {
-    const target = Math.max(40, Math.round(estTokens(entry.content) * ratio));
-    return `Target length: about ${target} tokens (${Math.round(ratio * 100)}% of the original).\nEntry title: ${entry.comment || '(none)'}\n\n<entry>\n${entry.content}\n</entry>`;
+const CONDENSE_BASE = `You condense SillyTavern lorebook entries to save prompt tokens while keeping the entry accurate and usable.
+Shared rules:
+- Keep the exact original language of the entry — NEVER translate.
+- Keep all SillyTavern macros verbatim ({{char}}, {{user}}, {{outlet::...}}, {{getvar::...}}, {{setvar::...}}, <BOT>, <USER>).
+- Keep existing section headings and exact proper names, numbers, dates, and tags.
+- Do NOT invent new facts, soften flaws/conflicts, or add explanations/notes.
+Keep any thinking brief. Output ONLY the condensed entry inside <entry>...</entry> tags, nothing else.`;
+
+export const CONDENSE_PROMPTS = {
+    character: `${CONDENSE_BASE}
+Entry type: CHARACTER / NPC profile.
+Preserve: name, age, role, relationships (especially toward {{user}}/{{char}}), appearance anchors, abilities and limits, secrets, emotional triggers, moral flaws, and VOICE (speech pattern, tone, quirks, plus 1-2 short signature quotes or sample lines if present).
+Cut: redundant prose, repeated adjectives, filler transitions, and biographical fluff that does not change how the character acts or speaks.
+Use compact bullet points under short headings. Do NOT flatten personality into sterile dictionary labels.`,
+
+    world: `${CONDENSE_BASE}
+Entry type: WORLD / LOCATION / LORE / ITEM.
+Preserve: facts, rules, hierarchy, geography, timeline/dates, factions, numbers, mechanics, limits, costs, consequences, and 1-2 concrete sensory anchors if the entry describes a place.
+Cut: flowery narration, rhetorical asides, jokes, and repetition.
+Use terse, scannable bullet points under short headings.`,
+
+    rule: `${CONDENSE_BASE}
+Entry type: SYSTEM / WRITING RULE / INSTRUCTION.
+Preserve EVERY conditional and constraint verbatim in meaning (if, unless, only when, never, always, must, except), all numeric thresholds, formatting/tag templates, and exact enum values.
+Cut ONLY duplicate phrasing and extra examples (keep at most 1 concise example per rule). Do NOT merge distinct rules if nuance could be lost.`,
+};
+
+export const CONDENSE_SYSTEM = CONDENSE_PROMPTS.world;
+
+export function detectCondenseKind(entry) {
+    const title = String(entry?.comment ?? '').toLowerCase();
+    const text = String(entry?.content ?? '');
+    const cat = String(entry?.extensions?.lore_master_category ?? '').toLowerCase();
+    const hay = `${title}\n${cat}`;
+    if (/(rule|system|format|instruction|writing|style|prompt|guideline|template|constraint|กฎ|ระบบ|สไตล์|รูปแบบ|คำสั่ง)/i.test(hay)
+        || (entry?.constant && /\b(never|always|must|do not|output only|format:)\b/i.test(text))) {
+        return 'rule';
+    }
+    if (/(npc|character|persona|profile|ตัวละคร|ประวัติ)/i.test(hay)
+        || /\b(appearance|personality|speech|quirks?|likes|dislikes|voice|backstory|age:|height:)\b/i.test(text.slice(0, 1200))) {
+        return 'character';
+    }
+    return 'world';
 }
-/** Clean the model's rewrite; null if it is unusable. */
-export function cleanCondensed(text, original) {
-    const t = String(text ?? '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^```\w*\n?|```$/gm, '').replace(/<\/?entry>/gi, '').trim();
-    if (!t) return null;
-    // longer than the original, or a tiny stub: not a usable rewrite
-    if (estTokens(t) >= estTokens(original) * 0.95 || estTokens(t) < Math.min(20, estTokens(original) * 0.1)) return null;
+
+export function condenseRequest(entry, ratio = 0.5, { kind = null } = {}) {
+    const origTok = estTokens(entry?.content ?? '');
+    const target = Math.max(40, Math.round(origTok * ratio));
+    const resolvedKind = kind && CONDENSE_PROMPTS[kind] ? kind : detectCondenseKind(entry);
+    return [
+        `Type: ${resolvedKind}`,
+        `Target length: roughly ${target} tokens (~${Math.round(ratio * 100)}% of original ≈${origTok} tokens).`,
+        `Entry title: ${entry?.comment || '(none)'}`,
+        '',
+        `<entry>\n${entry?.content ?? ''}\n</entry>`,
+    ].join('\n');
+}
+
+export const condenseBudget = (entry, ratio = 0.5) =>
+    Math.max(2500, Math.round(estTokens(entry?.content ?? '') * (ratio + 0.6)) + 2000);
+
+const distinctNumbers = s => [...new Set(String(s ?? '').match(/\d+(?:[.,:/-]\d+)*/g) ?? [])];
+
+export function validateCondensed(text, original, { kind = 'world' } = {}) {
+    const stripped = String(text ?? '')
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .replace(/^```\w*[ \t]*$/gm, '')
+        .trim();
+    if (!stripped) throw new Error('ได้คำตอบว่าง');
+    const tagMatch = /<entry>([\s\S]*?)<\/entry>/i.exec(stripped);
+    if (/<entry>/i.test(stripped) && !tagMatch) throw new Error('คำตอบถูกตัดกลางทาง (ไม่ปิด </entry>)');
+    const t = (tagMatch ? tagMatch[1] : stripped).replace(/<\/?entry>/gi, '').trim();
+    if (!t) throw new Error('ได้เนื้อหาว่างหลังย่อ');
+
+    const origTok = estTokens(original);
+    const newTok = estTokens(t);
+    if (newTok >= origTok * 0.95) throw new Error('เนื้อหาไม่สั้นลงจากต้นฉบับ');
+    if (newTok < Math.min(20, origTok * 0.1)) throw new Error('สั้นผิดปกติ อาจตัดเนื้อหาหาย');
+
     const tl = t.toLowerCase();
-    for (const m of extractMacros(original)) if (!tl.includes(m.toLowerCase())) return null;
-    return t;
+    for (const m of extractMacros(original)) {
+        if (!tl.includes(m.toLowerCase())) throw new Error(`มาโคร ${m} หายไป`);
+    }
+
+    const origLang = textLanguage(original);
+    const newLang = textLanguage(t);
+    if (origLang && origLang.share >= 0.45 && origLang.lang !== newLang?.lang) {
+        throw new Error(`ภาษาเปลี่ยนหลังย่อ (${origLang.lang} → ${newLang?.lang ?? 'en'})`);
+    }
+    if (!origLang && newLang && newLang.share >= 0.45) {
+        throw new Error(`ภาษาเปลี่ยนหลังย่อ (en → ${newLang.lang})`);
+    }
+
+    const warnings = [];
+    const origNums = distinctNumbers(original);
+    if (origNums.length) {
+        const missingNums = origNums.filter(n => !t.includes(n));
+        const missRatio = missingNums.length / origNums.length;
+        if ((kind === 'rule' && missingNums.length) || (origNums.length >= 3 && missRatio > 0.5)) {
+            warnings.push(`ตัวเลขที่อาจหาย: ${missingNums.slice(0, 6).join(', ')}`);
+        }
+    }
+    if (kind === 'rule' && /\b(never|unless|except|only when|must not)\b/i.test(original)
+        && !/\b(never|unless|except|only when|must not|don't|do not|ห้าม|ยกเว้น)\b/i.test(t)) {
+        warnings.push('ไม่พบคำเงื่อนไข/ข้อห้ามจากต้นฉบับ ควรเทียบก่อนใช้');
+    }
+    return { text: t, warnings };
+}
+
+/** Clean the model's rewrite; null if it is unusable. */
+export function cleanCondensed(text, original, opts = {}) {
+    try { return validateCondensed(text, original, opts).text; } catch { return null; }
 }
 
 // ---------------------------------------------------------------- AI: translate entries into English
@@ -1598,32 +1839,61 @@ export const wantsTranslation = e => { const l = entryLanguage(e); return !!l &&
 /** Written in a script other than Latin or Thai (Thai keys are for the chat, so they always stay). */
 const hasForeignScript = s => SCRIPTS.some(([lang, re]) => lang !== 'th' && new RegExp(re.source).test(s));
 
-export const TRANSLATE_SYSTEM = `You translate lorebook (World Info) entries for a roleplay into natural, fluent English.
-Translate everything that is not English: the title, every keyword and the content. Keep the meaning and every detail: do not shorten, summarize, add or explain anything.
-Keep the layout: headings, bullet points, line breaks, brackets, and formats such as "Name: value" or W++ lists. Keep words that are already English as they are.
-Keep macros such as {{char}} and {{user}} exactly as written.
-Names of people, places and groups: romanize them the usual way for their language (Korean: Revised Romanization, family name first and the given name as one word, e.g. 김민준 → Kim Minjun; Japanese: Hepburn) unless the entry itself or the list of known names gives a spelling. Spell each name the same way every time. Names made of ordinary words may be translated (a café called 달빛 → Moonlight Café).
-Keywords are what the chat is scanned for, so each one must be a word or name someone would actually write in English: one keyword per line.
-Keep any thinking brief. Answer in exactly this format and nothing else:
+export const TRANSLATE_SYSTEM = `You translate SillyTavern lorebook (World Info) entries into natural, fluent English for roleplay.
+Translate all non-English text: title, keywords, secondary keywords, and content. Keep every detail and nuance — do not shorten, summarize, omit, or add commentary.
+
+Formatting & macros:
+- Preserve structure: headings, bullet points, line breaks, brackets, "Key: value" / W++ lists, and any leading [Category] tag in the title.
+- Keep words already in English as written.
+- Preserve all SillyTavern macros verbatim: {{char}}, {{user}}, {{outlet::...}}, {{getvar::...}}, {{setvar::...}}, <BOT>, <USER>.
+
+Romanization & naming consistency (always follow "Known names" first):
+- Korean (ko): Revised Romanization, family name first, given name as one word (김민준 -> Kim Minjun).
+- Japanese (ja): Hepburn romanization. Keep load-bearing honorifics/titles consistent (-san, -sama, -senpai, -dono).
+- Chinese (zh) — modern & xianxia/wuxia:
+  * People: Hanyu Pinyin without tone marks, family name first, given name as one word (沈清秋 -> Shen Qingqiu).
+  * Xianxia/wuxia terminology (realms/stages, sects, clans, techniques, artifacts, spirit roots, formations, titles): pick ONE consistent English rendering or Pinyin per term and reuse it across the entry; keep rank/title hierarchy clear (e.g. Shizun, Sect Master, Grand Elder, Senior Brother, Junior Sister, Daoist Fellow). Prefer clear idiomatic English for cultivation concepts/titles ("Nascent Soul", "Foundation Establishment", "Sword Intent", "Dantian") and Pinyin for proper names ("Qingyun Sect", "Luo Binghe"), unless Known names specifies otherwise.
+  * Translate descriptive idioms/chengyu for meaning; do not keep raw hanzi except optionally once after an ambiguous proper name if the source itself paired them.
+- Record every recurring proper noun, sect/org, realm, technique, place, or artifact in <names> as "original = English".
+
+Keyword hygiene (<keys> / <secondary>):
+- Keywords are scanned against chat text. One keyword per line.
+- Include distinctive proper names, aliases, full names, sect/place names, and technique names a player would write in English.
+- Do NOT output standalone generic English nouns (brother, sword, master, elder, sect, cultivation, cafe), bare numbers, punctuation, or macros ({{char}}, {{user}}).
+- For <secondary>, only translate secondary keywords that already existed; leave empty if input says (none).
+
+Keep any thinking brief. Answer in EXACTLY this XML format and nothing else:
 <title>translated title</title>
 <keys>
 one keyword per line
 </keys>
 <secondary>
-one keyword per line (leave empty when there are none)
+one keyword per line (leave empty when none)
 </secondary>
 <names>
-original = English, one per line, for every name of a person, place or group in this entry
+original = English (one per line)
 </names>
 <content>
 the translated content
 </content>`;
 
-/** Known spellings (original -> English) that matter for this entry. */
-export function namesFor(entry, known, max = 60) {
+/** Sort translation queue so Latin-glossed and constant/overview entries translate first, anchoring names. */
+export function orderForTranslation(entries) {
+    const score = e => {
+        const all = [e.comment, ...(e.key ?? []), e.content].join('\n');
+        const hasLatin = /[A-Za-z]{2,}/.test(all);
+        const len = String(e.content ?? '').length;
+        return (hasLatin ? 0 : 100) + (e.constant ? 0 : 50) + (len < 1500 ? 0 : 10);
+    };
+    return [...entries].sort((a, b) => score(a) - score(b));
+}
+
+/** Known spellings (original -> English) that matter for this entry, sorted longest-first. */
+export function namesFor(entry, known, max = 80) {
     const text = [entry.comment, ...(entry.key ?? []), ...(entry.keysecondary ?? []), entry.content].join('\n');
+    const sorted = [...(known ?? [])].sort((a, b) => String(b[0] ?? '').length - String(a[0] ?? '').length);
     const out = [];
-    for (const [orig, en] of known ?? []) {
+    for (const [orig, en] of sorted) {
         if (out.length >= max) break;
         if (orig && text.includes(orig)) out.push([orig, en]);
     }
@@ -1643,44 +1913,96 @@ export function translateRequest(entry, known = []) {
     ].filter(x => x !== '').join('\n');
 }
 /** Room for the answer: English runs about one token per CJK/Hangul character, plus room to think. */
-export const translateBudget = entry => Math.max(4000, Math.round(String([entry.comment, ...(entry.key ?? []), entry.content].join(' ')).length * 1.3) + 2000);
+export const translateBudget = entry =>
+    Math.max(5000, Math.round(String([entry.comment, ...(entry.key ?? []), entry.content].join(' ')).length * 1.5) + 3000);
+
+const CJK_LANGS = new Set(['ko', 'ja', 'zh']);
+const nonEmptyLines = s => String(s ?? '').split('\n').map(l => l.trim()).filter(Boolean).length;
+const compactLen = s => String(s ?? '').replace(/\s+/g, '').length;
 
 /**
  * Read the model's translation. Throws (in Thai, for the progress card) when it is unusable,
  * so ask() moves on to the next API.
- * @returns {{comment:string, key:string[], keysecondary:string[], content:string, names:[string,string][]}}
+ * @returns {{comment:string, key:string[], keysecondary:string[], content:string, names:[string,string][], keyWarn:{k:string, warnings:any[]}[]}}
  */
 export function parseTranslation(text, entry) {
-    const t = String(text ?? '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^```\w*[ \t]*$/gm, '');
-    const tag = name => { const m = new RegExp(`<${name}>([\\s\\S]*?)</${name}>`, 'i').exec(t); return m ? m[1].trim() : null; };
-    const lines = s => String(s ?? '').split('\n').map(x => x.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim()).filter(x => x && !/^\(?none\)?$/i.test(x));
+    const t = String(text ?? '')
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .replace(/^```\w*[ \t]*$/gm, '')
+        .trim();
+    const tag = name => {
+        const m = new RegExp(`<${name}>([\\s\\S]*?)<\\/${name}>`, 'i').exec(t);
+        return m ? m[1].trim() : null;
+    };
+    const lines = s => String(s ?? '')
+        .split('\n')
+        .map(x => x.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim())
+        .filter(x => x && !/^\(?none\)?$/i.test(x));
+
     const orig = String(entry.content ?? '');
     let content = tag('content');
     if (content === null) {
-        if (orig.trim()) throw new Error(/<content>/i.test(t) ? 'คำตอบถูกตัดกลางทาง (ไม่ครบ)' : 'คำตอบไม่ตรงรูปแบบ');
+        if (orig.trim()) throw new Error(/<content>/i.test(t) ? 'คำตอบถูกตัดกลางทาง (ไม่ปิด </content>)' : 'คำตอบไม่ตรงรูปแบบ');
         content = '';
     }
     content = content.replace(/^<entry>\s*|\s*<\/entry>$/gi, '').trim();
     if (orig.trim() && !content) throw new Error('ได้เนื้อหาว่าง');
+
     const cl = content.toLowerCase();
-    for (const m of extractMacros(orig)) if (!cl.includes(m.toLowerCase())) throw new Error(`มาโคร ${m} หายไป`);
+    for (const m of extractMacros(orig)) {
+        if (!cl.includes(m.toLowerCase())) throw new Error(`มาโคร ${m} หายไป`);
+    }
+
     const from = entryLanguage(entry);
     if (from && from.lang !== 'th' && orig.trim()) {
         const left = textLanguage(content);
-        if (left?.lang === from.lang && left.share > 0.2) throw new Error('ยังแปลไม่หมด');
-        // English is never much shorter than Korean / Japanese / Chinese for the same text
-        if (content.length < orig.length * 0.4) throw new Error('สั้นกว่าต้นฉบับมาก อาจแปลไม่ครบ');
+        const sameScript = left?.lang === from.lang || (CJK_LANGS.has(from.lang) && CJK_LANGS.has(left?.lang));
+        if (sameScript && left.share > 0.15) throw new Error('ยังแปลไม่หมด');
+
+        const origCompact = compactLen(orig);
+        const outCompact = compactLen(content);
+        const minRatio = CJK_LANGS.has(from.lang) && origCompact >= 120 ? 0.5 : 0.4;
+        if (outCompact < origCompact * minRatio) throw new Error('สั้นกว่าต้นฉบับมาก อาจแปลไม่ครบ');
+
+        const oLines = nonEmptyLines(orig);
+        const cLines = nonEmptyLines(content);
+        if (oLines >= 6 && cLines < Math.ceil(oLines * 0.5)) {
+            throw new Error(`โครงสร้างบรรทัดหายไป (${cLines}/${oLines} บรรทัด)`);
+        }
     }
-    const key = cleanKeys(lines(tag('keys')));
-    const plainKeys = (entry.key ?? []).filter(k => !parseRegexKey(String(k).trim()));
-    if (plainKeys.length && !key.length) throw new Error('ไม่ได้คีย์กลับมา');
+
+    const rawKeys = cleanKeys(lines(tag('keys')));
+    const plainOrigKeys = (entry.key ?? []).filter(k => !parseRegexKey(String(k).trim()));
+    if (plainOrigKeys.length && !rawKeys.length) throw new Error('ไม่ได้คีย์กลับมา');
+
+    const safeKeys = rawKeys.filter(k => !keyWarnings(k).some(w => w.level === 'bad'));
+    const key = safeKeys.length ? safeKeys : rawKeys;
+    const keyWarn = key
+        .map(k => ({ k, warnings: keyWarnings(k).filter(w => w.level !== 'info') }))
+        .filter(x => x.warnings.length);
+
     const names = [];
+    const seenName = new Set();
     for (const l of lines(tag('names'))) {
         const m = /^(.+?)\s*(?:=|→|->)\s*(.+)$/.exec(l);
-        if (m && hasForeignScript(m[1]) && !hasForeignScript(m[2])) names.push([m[1].trim(), m[2].trim()]);
+        if (!m) continue;
+        const origN = m[1].trim(), enN = m[2].trim();
+        if (!origN || !enN || origN === enN || seenName.has(origN)) continue;
+        if (hasForeignScript(origN) && !hasForeignScript(enN)) {
+            seenName.add(origN);
+            names.push([origN, enN]);
+        }
     }
+
     const title = tag('title');
-    return { comment: title && !/^\(?none\)?$/i.test(title) ? title : entry.comment || '', key, keysecondary: cleanKeys(lines(tag('secondary'))), content, names };
+    return {
+        comment: title && !/^\(?none\)?$/i.test(title) ? title.replace(/\s+/g, ' ').trim() : entry.comment || '',
+        key,
+        keysecondary: (entry.keysecondary ?? []).length ? cleanKeys(lines(tag('secondary'))) : [],
+        content,
+        names,
+        keyWarn,
+    };
 }
 
 /**
