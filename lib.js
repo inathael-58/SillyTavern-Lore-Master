@@ -340,17 +340,45 @@ export function mergeBooks(books) {
 }
 
 /** Entries → a SillyTavern world file. Internal `_` fields are dropped. */
-export function toWorld(entries, { prefixSource = false, template = ENTRY_DEFAULTS } = {}) {
-    const world = { entries: {} };
+export function toWorld(entries, { prefixSource = false, template = ENTRY_DEFAULTS, baseWorld = null, preserveUids = !!baseWorld } = {}) {
+    const world = baseWorld ? structuredClone(baseWorld) : { entries: {} };
+    const prevEntries = world.entries && typeof world.entries === 'object' ? world.entries : {};
+    world.entries = {};
+
+    const used = new Set();
+    let nextUid = 0;
+    if (preserveUids) {
+        for (const k of Object.keys(prevEntries)) {
+            const n = Number(k);
+            if (Number.isInteger(n) && n >= nextUid) nextUid = n + 1;
+        }
+        for (const e of entries) {
+            if (typeof e.uid === 'number' && Number.isInteger(e.uid) && e.uid >= nextUid) nextUid = e.uid + 1;
+        }
+    }
+
     entries.forEach((e, i) => {
         const clean = { ...structuredClone(template) };
         for (const [k, v] of Object.entries(e)) if (!k.startsWith('_')) clean[k] = structuredClone(v);
-        clean.uid = i;
-        clean.displayIndex = i;
+        if (preserveUids) {
+            let uid = (typeof e.uid === 'number' && Number.isInteger(e.uid) && e.uid >= 0 && !used.has(e.uid)) ? e.uid : nextUid++;
+            while (used.has(uid)) uid = nextUid++;
+            used.add(uid);
+            clean.uid = uid;
+            clean.displayIndex = (typeof e.displayIndex === 'number' && Number.isInteger(e.displayIndex) && e.displayIndex >= 0) ? e.displayIndex : i;
+        } else {
+            clean.uid = i;
+            clean.displayIndex = i;
+            used.add(i);
+        }
         if (prefixSource && e._src && !clean.comment.startsWith(`[${e._src}]`)) clean.comment = `[${e._src}] ${clean.comment}`.trim();
         clean.selective = (clean.keysecondary?.length ?? 0) > 0 || clean.selective;
-        world.entries[i] = clean;
+        world.entries[clean.uid] = clean;
     });
+
+    if (preserveUids && Array.isArray(world.originalData?.entries)) {
+        world.originalData.entries = world.originalData.entries.filter(x => used.has(Number(x.id)));
+    }
     return world;
 }
 
@@ -600,20 +628,33 @@ export function diagnose(entries, ctx = {}) {
                 const sameBook = (a.e._src ?? '') === (b.e._src ?? '');
                 if (sameBook && a.e.comment.trim().toLowerCase() !== b.e.comment.trim().toLowerCase()) continue;
                 // "Head Coach Raymond Hale" ends with "Coach Raymond Hale"
-                const same = a.t === b.t || a.t.endsWith(` ${b.t}`) || b.t.endsWith(` ${a.t}`);
-                if (!same) continue;
+                const exactTitle = a.t === b.t;
+                const suffixMatch = !exactTitle && (a.t.endsWith(` ${b.t}`) || b.t.endsWith(` ${a.t}`));
+                if (!exactTitle && !suffixMatch) continue;
                 const [keep, drop] = a.e.content.length >= b.e.content.length ? [a.e, b.e] : [b.e, a.e];
                 used.add(drop);
                 pairedTitle.add(`${a.t}|${a.e._src}`).add(`${b.t}|${b.e._src}`);
                 dupPairs.push([keep, drop]);
+                const hasSec = (keep.keysecondary?.length ?? 0) > 0 || (drop.keysecondary?.length ?? 0) > 0;
+                const conflictLogic = hasSec && (keep.selectiveLogic ?? 0) !== (drop.selectiveLogic ?? 0);
+                const conflictSetting = (keep.position ?? 0) !== (drop.position ?? 0) || !!keep.constant !== !!drop.constant;
+                const warns = [];
+                if (suffixMatch) warns.push('ชื่อคล้ายกันเท่านั้น');
+                if (conflictLogic) warns.push('เงื่อนไขคีย์รองต่างกัน');
+                if (conflictSetting) warns.push('ตำแหน่ง/ติดตลอดต่างกัน');
                 const where = keep._src && drop._src && keep._src !== drop._src ? ` (${drop._src} → ${keep._src})` : '';
-                changes.push(change({ op: 'merge', uid: drop.uid, into: keep.uid, label: `รวม “${drop.comment}” เข้ากับ “${keep.comment}”${where}` }));
+                const warnText = warns.length ? ` — ${warns.join(', ')} (ตรวจก่อนรวม)` : '';
+                changes.push(change({
+                    op: 'merge', uid: drop.uid, into: keep.uid,
+                    checked: warns.length === 0,
+                    label: `รวม “${drop.comment}” เข้ากับ “${keep.comment}”${where}${warnText}`,
+                }));
             }
         }
         if (changes.length) issues.push({
             id: 'dupes', kind: 'safe', short: 'รวมเอนทรีที่ซ้ำกัน', severity: 'mid',
             fix: 'รวมเนื้อหาของทั้งสองไว้ในเอนทรีที่ยาวกว่า และรวมคีย์ของทั้งสอง ตัวที่สั้นกว่าถูกลบ',
-            tradeoff: 'เอนทรีที่รวมแล้วยาวขึ้น แต่ไม่ติดซ้ำ 2 ที่ และไม่มีข้อมูลขัดกัน ตรวจเฉพาะข้ามเล่ม ในเล่มเดียวกันคนเขียนมักตั้งใจแยกหัวข้อ', title: `เรื่องเดียวกันเขียนไว้ 2 ที่ ${changes.length} คู่`,
+            tradeoff: 'เอนทรีที่รวมแล้วยาวขึ้น แต่ไม่ติดซ้ำ 2 ที่ คู่ที่ชื่อแค่คล้ายกันหรือตั้งค่าต่างกัน (selectiveLogic / ตำแหน่ง / constant) จะไม่ติ๊กให้อัตโนมัติ', title: `เรื่องเดียวกันเขียนไว้ 2 ที่ ${changes.length} คู่`,
             why: 'คีย์ของทั้งสองตัวทับกัน พอพูดถึงเรื่องนี้จะติดทั้งคู่ กินโทเคน 2 เท่า และถ้าเนื้อหาไม่ตรงกัน โมเดลจะสับสน รวมเป็นเอนทรีเดียว: เอาเนื้อหามาต่อกันและรวมคีย์',
             changes,
         });
@@ -628,6 +669,7 @@ export function diagnose(entries, ctx = {}) {
     const reachOf = new Map(live.map(o => [o, scanAll(subMacros(o.content, names))]));
     {
         const changes = [];
+        const ownsBook = ctx.bookBelongsToChar !== false;
         const always = [names.char, names.user, ...String(names.char ?? '').split(/\s+/)].filter(s => s && s.length > 1).map(s => s.toLowerCase());
         const minShare = Math.max(4, Math.ceil(live.length * 0.4));
         const hub = [];
@@ -651,8 +693,11 @@ export function diagnose(entries, ctx = {}) {
                     hub.push(change({ op: 'removeKey', uid: e.uid, key: k, checked: false, label: `${nameOf(e)}: ลบคีย์ “${k}” (อยู่ในเนื้อหาของ ${keyFreq.get(lk)} เอนทรี)` }));
                     continue;
                 }
-                const why = reason === 'macro' ? 'ชื่อผู้เล่น/ตัวละครหลัก' : 'ชื่อตัวละครหลัก';
-                changes.push(change({ op: 'removeKey', uid: e.uid, key: k, checked: left > 0, label: `${nameOf(e)}: ลบคีย์ “${k}” (${why})` }));
+                const autoTick = left > 0 && (reason === 'macro' || ownsBook);
+                const why = reason === 'macro'
+                    ? 'ชื่อผู้เล่น/ตัวละครหลัก'
+                    : ownsBook ? 'ชื่อตัวละครหลัก' : 'ตรงกับชื่อแชทที่เปิดอยู่ แต่เล่มนี้ไม่ใช่เล่มหลักของตัวละครนี้ (ไม่ติ๊กให้)';
+                changes.push(change({ op: 'removeKey', uid: e.uid, key: k, checked: autoTick, label: `${nameOf(e)}: ลบคีย์ “${k}” (${why})` }));
             }
         }
         if (hub.length) issues.push({
@@ -666,7 +711,9 @@ export function diagnose(entries, ctx = {}) {
             id: 'everywhere', kind: 'keys', short: 'ลบคีย์ที่เป็นชื่อตัวละครหลัก', severity: 'high', title: `คีย์เป็นชื่อตัวละครหลัก ${changes.length} คีย์`,
             why: 'ST ใส่ชื่อคนพูดไว้หน้าทุกข้อความ ชื่อตัวละครหลักและ {{user}} จึงอยู่ในแชททุกเทิร์น เอนทรีที่ใช้ชื่อพวกนี้เป็นคีย์จะติดตลอดเหมือนเป็น constant',
             fix: 'ลบชื่อนั้นออกจากคีย์ เอนทรีจะติดด้วยคีย์อื่นที่เหลือแทน',
-            tradeoff: 'ข้อมูลของตัวละครหลักมักอยู่ในการ์ดอยู่แล้ว ถ้าอยากให้เอนทรีนี้อยู่ทุกเทิร์นจริง ๆ ให้เอาติ๊กออก แล้วตั้งเป็น “ติดตลอด” แทน',
+            tradeoff: ownsBook
+                ? 'ข้อมูลของตัวละครหลักมักอยู่ในการ์ดอยู่แล้ว ถ้าอยากให้เอนทรีนี้อยู่ทุกเทิร์นจริง ๆ ให้เอาติ๊กออก แล้วตั้งเป็น “ติดตลอด” แทน'
+                : 'เล่มนี้เป็นเล่ม Global หรือของตัวละครอื่น จึงไม่ติ๊กชื่อตัวละครของแชทที่เปิดอยู่ให้อัตโนมัติ เลือกติ๊กเองหากตั้งใจลบ',
             changes,
         });
     }
@@ -766,16 +813,30 @@ export function diagnose(entries, ctx = {}) {
             const ranked = [...links.keys()].sort((a, b) => links.get(b).length - links.get(a).length).slice(0, 40)
                 .map(e => ({ e, n: reach(e) })).sort((a, b) => b.n - a.n);
             const top = ranked[0];
+            const delaySources = [];
+            const safeSources = [];
+            for (const [src, targets] of links) {
+                if (targets.some(t => t.delayUntilRecursion)) delaySources.push(src);
+                else safeSources.push(src);
+            }
+            const changes = [];
+            if (safeSources.length) {
+                changes.push(change({ op: 'setAll', field: 'preventRecursion', value: true, uids: safeSources.map(e => e.uid), label: `เปิด Prevent further recursion ให้ ${safeSources.length} เอนทรีที่ลากตัวอื่น` }));
+            }
+            if (delaySources.length) {
+                changes.push(change({ op: 'setAll', field: 'preventRecursion', value: true, checked: false, uids: delaySources.map(e => e.uid), label: `เปิด Prevent further recursion ให้ ${delaySources.length} เอนทรีที่ลากเอนทรีแบบ delayUntilRecursion (ไม่ติ๊กให้ — ถ้าเปิด เอนทรีปลายทางจะไม่มีวันติด)` }));
+            }
             issues.push({
                 id: 'recursion', kind: 'safe', short: 'ตัดลูกโซ่ recursion',
                 fix: 'เปิด “Prevent further recursion” ให้เอนทรีที่ลากตัวอื่น เนื้อหาของมันจะไม่ถูกเอาไปหาคีย์ต่อ',
-                tradeoff: 'เอนทรีจะติดเฉพาะตอนแชทพูดถึงจริง ไม่ถูกลากมาตามชื่อในเนื้อหาอื่น (แบบเดียวกับ JanitorAI) ข้อนี้ข้อเดียวแก้ระเบิดได้เกือบทั้งหมด ควรซ่อมก่อนข้ออื่น',
+                tradeoff: 'เอนทรีจะติดเฉพาะตอนแชทพูดถึงจริง ไม่ถูกลากมาตามชื่อในเนื้อหาอื่น (แบบเดียวกับ JanitorAI) ข้อนี้ข้อเดียวแก้ระเบิดได้เกือบทั้งหมด ควรซ่อมก่อนข้ออื่น' +
+                    (delaySources.length ? ` (เว้น ${delaySources.length} เอนทรีที่ตั้งใจลากตัวที่ตั้ง delayUntilRecursion ไว้ ไม่ติ๊กให้อัตโนมัติ)` : ''),
                 severity: ctx.recursive === false ? 'mid' : 'high',
                 title: `ลูกโซ่ recursion: ติด 1 เอนทรี ลากตามมาได้ถึง ${top.n} เอนทรี`,
                 why: 'เนื้อหาของเอนทรีมีชื่อของเอนทรีอื่น พอเอนทรีหนึ่งติด ST จะเอาเนื้อหาไปสแกนต่อ แล้วดึงเอนทรีอื่นตามมาเป็นทอด ๆ JanitorAI ไม่มีระบบนี้ บอทที่ทำมาจากที่นั่นจึงไม่ได้เขียนเผื่อ' +
                     (ctx.recursive === false ? ' (ตอนนี้ ST ของเราปิด recursion อยู่ แต่คนที่เอาไปใช้ต่ออาจเปิดไว้)' : ''),
                 examples: ranked.slice(0, 3).map(r => `${nameOf(r.e)} → ${links.get(r.e).slice(0, 4).map(nameOf).join(', ')}${links.get(r.e).length > 4 ? ` +${links.get(r.e).length - 4}` : ''} (รวมทอดต่อ ๆ ไป ${r.n})`),
-                changes: [change({ op: 'setAll', field: 'preventRecursion', value: true, uids: [...links.keys()].map(e => e.uid), label: `เปิด Prevent further recursion ให้ ${links.size} เอนทรีที่ลากตัวอื่น` })],
+                changes,
             });
         }
     }
@@ -790,19 +851,17 @@ export function diagnose(entries, ctx = {}) {
         const groups = new Set(consts.flatMap(e => groupsOf(e).slice(0, 1)));
         const { count, tokens } = turnSlots(consts);
         if (solo.length && (count > 3 || tokens > 1500)) {
-            const sorted = [...solo].sort((a, b) => estTokens(a.content) - estTokens(b.content));
-            const keepUid = sorted[0]?.uid;
             const inGroups = consts.length - solo.length;
             issues.push({
                 id: 'constant', kind: 'safe', short: 'เลิกติดตลอด (constant)', severity: 'high',
                 fix: 'เปลี่ยนเป็นติดเมื่อเจอคีย์',
-                tradeoff: 'เรื่องนั้นจะเข้า prompt เฉพาะเทิร์นที่มีคนพูดถึง เก็บตัวที่เล็กที่สุดไว้ให้ 1 ตัว ตัวไหนต้องรู้ทุกเทิร์นจริง ๆ ให้เอาติ๊กออก',
+                tradeoff: 'ไม่ติ๊กไว้ให้อัตโนมัติเพื่อไม่ให้เผลอปิดกฎโลกหรือสไตล์ที่ต้องอยู่ทุกเทิร์น — เลือกติ๊กเฉพาะตัวที่ควรติดเมื่อเจอคีย์ (เช่น ตัวละครรอง/สถานที่)',
                 title: `ติดตลอด (constant) ${solo.length} เอนทรี${groups.size ? ` + กลุ่มสุ่ม ${groups.size} กลุ่ม` : ''} ≈ ${tokens.toLocaleString()} โทเคนทุกเทิร์น`,
                 why: 'เอนทรี constant เข้า prompt ทุกเทิร์นโดยไม่ต้องเจอคีย์ ควรเหลือเฉพาะเรื่องที่ต้องรู้ตลอด เช่น ภาพรวมโลก ที่เหลือเปลี่ยนให้ติดเมื่อเจอคีย์' +
                     (inGroups ? ` (constant ${inGroups} เอนทรีที่อยู่ใน inclusion group นับกลุ่มละ 1 เพราะ ST สุ่มใส่แค่ตัวเดียวต่อเทิร์น จึงไม่อยู่ในรายการให้แก้)` : ''),
                 changes: solo.map(e => change({
                     op: 'set', uid: e.uid, field: 'constant', value: false,
-                    checked: e.uid !== keepUid && (e.key ?? []).length > 0,
+                    checked: false,
                     label: `${nameOf(e)} (≈${estTokens(e.content)} โทเคน)${(e.key ?? []).length ? '' : ' — ไม่มีคีย์ ถ้าเปลี่ยนจะไม่ติดเลย'}`,
                 })),
             });
@@ -974,6 +1033,26 @@ export function overCap(activated, caps) {
         count.set(e.world, n - 1);
     }
     return drop;
+}
+
+/**
+ * Check whether a per-turn cap is at or below the number of active constant entries.
+ * When constants >= cap, every keyword-triggered entry from the book will be dropped.
+ * @param {any[] | Record<string, any>} entries
+ * @param {number} cap
+ * @returns {{ cap: number, constants: number, keywords: number, starvesKeywords: boolean }}
+ */
+export function capVsConstants(entries, cap) {
+    const list = Array.isArray(entries) ? entries : Object.values(entries ?? {});
+    const limit = Number(cap) || 0;
+    let constants = 0;
+    let keywords = 0;
+    for (const e of list) {
+        if (!e || e.disable) continue;
+        if (e.constant) constants++;
+        else keywords++;
+    }
+    return { cap: limit, constants, keywords, starvesKeywords: limit > 0 && constants >= limit };
 }
 
 // ---------------------------------------------------------------- editor helpers
@@ -1297,18 +1376,47 @@ export const GLOSSARY_TITLE = '📖 อภิธานชื่อ (Lore Master)
 export const GLOSSARY_HEAD = 'ชื่อเฉพาะในเรื่องนี้ เวลาเขียนภาษาไทยให้สะกดตามนี้เสมอ:';
 export function isGlossary(e) { return !!e?.extensions?.[GLOSSARY_FLAG]; }
 
+const thSegmenter = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter('th', { granularity: 'word' }) : null;
+/** Match a Thai word on Intl.Segmenter word boundaries so short names don't match inside unrelated Thai words. */
+function thaiWordMatch(hay, needle) {
+    if (!needle || !hay.includes(needle)) return false;
+    if (!thSegmenter || !THAI.test(needle)) return true;
+    const bounds = new Set([0, hay.length]);
+    for (const seg of thSegmenter.segment(hay)) bounds.add(seg.index);
+    let pos = 0;
+    while ((pos = hay.indexOf(needle, pos)) !== -1) {
+        if (bounds.has(pos) && bounds.has(pos + needle.length)) return true;
+        pos += 1;
+    }
+    return false;
+}
+
+/** Extract all SillyTavern macros ({{...}}, <BOT>, <USER>) from text. */
+function extractMacros(text) {
+    return [...new Set(String(text ?? '').match(/\{\{[^{}\n]+\}\}|<(?:BOT|USER)>/gi) ?? [])];
+}
+
 /** "English name = Thai spelling" for every entry that has a Thai key. */
 export function glossaryLines(entries) {
     const out = [];
-    const seen = new Set();
+    const seenPair = new Set();
+    const seenEn = new Set();
     for (const e of entries) {
         if (isGlossary(e) || e.disable) continue;
         const th = (e.key ?? []).find(k => THAI.test(k) && !parseRegexKey(k));
         if (!th) continue;
-        const title = titleParts(String(e.comment ?? '').replace(/^\[[^\]]*\]\s*/, '')).find(p => /[A-Za-z]/.test(p) && !THAI.test(p));
-        const en = (title || (e.key ?? []).find(k => /[A-Za-z]/.test(k) && !parseRegexKey(k)) || '').trim();
-        if (!en || seen.has(en.toLowerCase())) continue;
-        seen.add(en.toLowerCase());
+        const stripped = String(e.comment ?? '').replace(/^\[[^\]]*\]\s*/, '').trim();
+        const title = titleParts(stripped).find(p => /[A-Za-z]/.test(p) && !THAI.test(p));
+        let en = (title || (e.key ?? []).find(k => /[A-Za-z]/.test(k) && !parseRegexKey(k)) || '').trim();
+        if (!en) continue;
+        // If two sub-topic entries share the base name (e.g. "Cody – Childhood" vs "Cody – Stats") with different Thai keys, keep both using the full title
+        if (seenEn.has(en.toLowerCase()) && !seenPair.has(`${en.toLowerCase()}|${th.toLowerCase()}`) && stripped && stripped.toLowerCase() !== en.toLowerCase() && /[A-Za-z]/.test(stripped)) {
+            en = stripped;
+        }
+        const pairKey = `${en.toLowerCase()}|${th.toLowerCase()}`;
+        if (seenPair.has(pairKey)) continue;
+        seenPair.add(pairKey);
+        seenEn.add(en.toLowerCase());
         out.push({ en, th });
     }
     return out;
@@ -1337,7 +1445,12 @@ export function upsertGlossaryList(entries, template = ENTRY_DEFAULTS) {
     const out = structuredClone(entries);
     const i = out.findIndex(isGlossary);
     if (!lines.length) return i >= 0 ? out.filter((_, j) => j !== i) : out;
-    if (i >= 0) { Object.assign(out[i], glossaryEntryFields(lines)); return out; }
+    // Refresh existing glossary content only, preserving user-customized position/order/constant/disable
+    if (i >= 0) {
+        out[i].content = glossaryContent(lines);
+        if (!out[i].comment) out[i].comment = GLOSSARY_TITLE;
+        return out;
+    }
     const uid = out.reduce((m, e) => Math.max(m, Number(e.uid) || 0), -1) + 1;
     out.push({ ...structuredClone(template), uid, displayIndex: out.length, ...glossaryEntryFields(lines), extensions: { [GLOSSARY_FLAG]: true } });
     return out;
@@ -1352,8 +1465,8 @@ export function pickGlossary(lines, { text = '', activated = [] } = {}) {
         // a given name on its own ("Cody" for "Cody Dawson"), but not "The" of "The Rail Crew"
         const first = en.split(/\s+/)[0];
         const useFirst = first.length > 2 && !COMMON_WORDS.has(first) && /^[A-Z]/.test(l.en);
-        return hay.includes(en) || hay.includes(th) || (useFirst && new RegExp(`(?:^|\\W)${escapeRegex(first)}(?:$|\\W)`).test(hay))
-            || fired.some(f => f.includes(en) || f.includes(th));
+        return hay.includes(en) || thaiWordMatch(hay, th) || (useFirst && new RegExp(`(?:^|\\W)${escapeRegex(first)}(?:$|\\W)`).test(hay))
+            || fired.some(f => f.includes(en) || thaiWordMatch(f, th));
     });
 }
 
@@ -1373,7 +1486,8 @@ export function cleanCondensed(text, original) {
     if (!t) return null;
     // longer than the original, or a tiny stub: not a usable rewrite
     if (estTokens(t) >= estTokens(original) * 0.95 || estTokens(t) < Math.min(20, estTokens(original) * 0.1)) return null;
-    for (const m of ['{{char}}', '{{user}}']) if (String(original).includes(m) && !t.includes(m)) return null;
+    const tl = t.toLowerCase();
+    for (const m of extractMacros(original)) if (!tl.includes(m.toLowerCase())) return null;
     return t;
 }
 
@@ -1483,7 +1597,8 @@ export function parseTranslation(text, entry) {
     }
     content = content.replace(/^<entry>\s*|\s*<\/entry>$/gi, '').trim();
     if (orig.trim() && !content) throw new Error('ได้เนื้อหาว่าง');
-    for (const m of new Set(orig.match(/\{\{\w+\}\}/g) ?? [])) if (!content.toLowerCase().includes(m.toLowerCase())) throw new Error(`มาโคร ${m} หายไป`);
+    const cl = content.toLowerCase();
+    for (const m of extractMacros(orig)) if (!cl.includes(m.toLowerCase())) throw new Error(`มาโคร ${m} หายไป`);
     const from = entryLanguage(entry);
     if (from && from.lang !== 'th' && orig.trim()) {
         const left = textLanguage(content);
@@ -1513,11 +1628,18 @@ export function applyTranslation(entry, tr, { keepKeys = false } = {}) {
     const stay = k => parseRegexKey(String(k).trim()) || !hasForeignScript(String(k));
     const oldKeys = (entry.key ?? []).filter(k => keepKeys || stay(k));
     const oldSec = (entry.keysecondary ?? []).filter(stay);
+    // Preserve leading [category] / [book] prefix from original comment if translation dropped it
+    const origPrefix = /^(\s*(?:\[[^\]]+\]|【[^】]+】|〔[^〕]+〕)\s*)/.exec(String(entry.comment ?? ''))?.[1];
+    const hasPrefix = /^\s*(?:\[[^\]]+\]|【[^】]+】|〔[^〕]+〕)/.test(String(tr.comment ?? ''));
+    const comment = origPrefix && !hasPrefix ? `${origPrefix.trim()} ${String(tr.comment ?? '').trim()}`.trim() : tr.comment;
+    // Filter out AI-generated junk keys (macros, pure numbers, 1-2 char words) when better keys exist
+    const vetted = (tr.key ?? []).filter(k => !keyWarnings(k).length);
+    const trKeys = vetted.length || oldKeys.length ? vetted : (tr.key ?? []);
     return {
         ...entry,
-        comment: tr.comment,
+        comment,
         content: tr.content,
-        key: cleanKeys([...tr.key, ...oldKeys]),
+        key: cleanKeys([...trKeys, ...oldKeys]),
         keysecondary: (entry.keysecondary ?? []).length ? cleanKeys([...tr.keysecondary, ...oldSec]) : (entry.keysecondary ?? []),
     };
 }
@@ -1527,33 +1649,52 @@ export function applyTranslation(entry, tr, { keepKeys = false } = {}) {
 // ---------------------------------------------------------------- update a book from a newer file
 
 /** Fields that only say how an entry fires and where it goes (not its title, keys or text). */
-export const SETTING_FIELDS = Object.keys(ENTRY_DEFAULTS).filter(k => !['key', 'keysecondary', 'comment', 'content', 'selective', 'addMemo'].includes(k));
+export const SETTING_FIELDS = [
+    ...Object.keys(ENTRY_DEFAULTS).filter(k => !['key', 'keysecondary', 'comment', 'content', 'selective', 'addMemo'].includes(k)),
+    'characterFilter',
+];
 const SETTING_LABEL = {
     constant: 'ติดตลอด', disable: 'เปิด/ปิด', position: 'ตำแหน่ง', order: 'order', depth: 'ความลึก', role: 'บทบาท',
     probability: 'ความน่าจะเป็น', useProbability: 'ความน่าจะเป็น', selectiveLogic: 'เงื่อนไขคีย์รอง', group: 'Inclusion group',
     groupOverride: 'Inclusion group', groupWeight: 'Inclusion group', sticky: 'Sticky', cooldown: 'Cooldown', delay: 'Delay',
     excludeRecursion: 'ลูกโซ่', preventRecursion: 'ลูกโซ่', delayUntilRecursion: 'ลูกโซ่', scanDepth: 'การสแกน',
     caseSensitive: 'การสแกน', matchWholeWords: 'การสแกน', vectorized: 'Vector', outletName: 'Outlet', ignoreBudget: 'งบโทเคน',
+    characterFilter: 'กรองตัวละคร',
 };
 export const settingLabel = k => SETTING_LABEL[k] ?? k;
 
 const lowerSet = list => new Set((list ?? []).map(k => String(k).trim().toLowerCase()));
-const sameValue = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+const normEol = s => String(s ?? '').replace(/\r\n?/g, '\n');
+function canonicalize(v) {
+    if (v === null || v === undefined || typeof v !== 'object') return v ?? null;
+    if (Array.isArray(v)) return v.map(canonicalize);
+    const out = {};
+    for (const k of Object.keys(v).sort()) out[k] = canonicalize(v[k]);
+    return out;
+}
+const sameValue = (a, b) => JSON.stringify(canonicalize(a)) === JSON.stringify(canonicalize(b));
 const fullTitle = e => String(e.comment ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
 /** The title without a bracketed prefix: "[Old Book] Cody" → "cody" (merged books carry one). */
 function bareTitleKey(e) {
     const t = String(e.comment ?? '').trim();
     const sp = /^[[【〔(（]/.test(t) ? splitCategory(t) : null;
-    return (sp ? sp.rest : t).toLowerCase().replace(/\s+/g, ' ');
+    // Do not strip numeric index prefixes like "(1) Cody" or "[2] Cody"
+    if (!sp || /^\d+$/.test(sp.cat.trim())) return t.toLowerCase().replace(/\s+/g, ' ');
+    return sp.rest.toLowerCase().replace(/\s+/g, ' ');
 }
-const contentKey = e => String(e.content ?? '').trim().replace(/\s+/g, ' ');
+const contentKey = e => normEol(e.content).trim().replace(/\s+/g, ' ');
+function stableHash(s) {
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return (h >>> 0).toString(36);
+}
 
 /**
  * Pair the entries of a book with the entries of a newer file of it.
- * Tries, in turn: the same title · the same title without a "[book]" prefix · the same text · the same keys,
- * where the book may have more (keys added here); the last only when it picks out one entry on each side.
+ * Tries, in turn: the same title · the same title without a "[book]" prefix · the same text · bidirectional key overlap.
+ * Ambiguous duplicate titles and key-only matches are flagged so the UI does not auto-tick them blindly.
  * Lore Master's glossary entry is left out.
- * @returns {{ pairs: {old:any, next:any, by:'title'|'bare'|'content'|'keys'}[], added: any[], gone: any[] }}
+ * @returns {{ pairs: {old:any, next:any, by:'title'|'bare'|'content'|'keys', ambiguous?:boolean}[], added: any[], gone: any[] }}
  */
 export function matchEntries(oldList, newList) {
     const olds = oldList.filter(e => !isGlossary(e));
@@ -1561,36 +1702,82 @@ export function matchEntries(oldList, newList) {
     const takenOld = new Set();
     const takenNew = new Set();
     const pairs = [];
+    const keySets = new Map([...olds, ...news].map(e => { const k = lowerSet(e.key); k.delete(''); return [e, k]; }));
+    const jaccard = (a, b) => {
+        if (!a.size || !b.size) return 0;
+        let inter = 0;
+        for (const k of a) if (b.has(k)) inter++;
+        return inter / (a.size + b.size - inter);
+    };
+
     const pass = (by, keyOf) => {
-        const pool = new Map();
+        const oldPool = new Map();
+        const newPool = new Map();
         for (const e of olds) {
             if (takenOld.has(e)) continue;
             const k = keyOf(e);
             if (!k) continue;
-            if (!pool.has(k)) pool.set(k, []);
-            pool.get(k).push(e);
+            if (!oldPool.has(k)) oldPool.set(k, []);
+            oldPool.get(k).push(e);
         }
         for (const e of news) {
             if (takenNew.has(e)) continue;
             const k = keyOf(e);
-            const list = k && pool.get(k);
-            if (!list?.length) continue;
-            const old = list.shift();
-            takenOld.add(old); takenNew.add(e);
-            pairs.push({ old, next: e, by });
+            if (!k || !oldPool.has(k)) continue;
+            if (!newPool.has(k)) newPool.set(k, []);
+            newPool.get(k).push(e);
+        }
+        for (const [k, nList] of newPool) {
+            const oList = oldPool.get(k);
+            if (!oList?.length) continue;
+            if (oList.length === 1 && nList.length === 1) {
+                const old = oList[0], next = nList[0];
+                // For bare prefix stripping, avoid colliding two different explicit bracketed categories like [NPC] vs [Location]
+                if (by === 'bare') {
+                    const spO = splitCategory(String(old.comment ?? '').trim());
+                    const spN = splitCategory(String(next.comment ?? '').trim());
+                    if (spO && spN && spO.cat.toLowerCase() !== spN.cat.toLowerCase()) continue;
+                }
+                takenOld.add(old); takenNew.add(next);
+                pairs.push({ old, next, by });
+                continue;
+            }
+            // Ambiguous duplicate titles: first pair exact content matches, then pair remaining by best key/content similarity
+            const remOld = [...oList];
+            const remNew = [];
+            for (const next of nList) {
+                const ck = contentKey(next);
+                const idx = ck ? remOld.findIndex(o => contentKey(o) === ck) : -1;
+                if (idx >= 0) {
+                    const old = remOld.splice(idx, 1)[0];
+                    takenOld.add(old); takenNew.add(next);
+                    pairs.push({ old, next, by });
+                } else remNew.push(next);
+            }
+            for (const next of remNew) {
+                if (!remOld.length) break;
+                let bestIdx = 0, bestScore = -1;
+                for (let i = 0; i < remOld.length; i++) {
+                    const sc = jaccard(keySets.get(remOld[i]), keySets.get(next));
+                    if (sc > bestScore) { bestScore = sc; bestIdx = i; }
+                }
+                const old = remOld.splice(bestIdx, 1)[0];
+                takenOld.add(old); takenNew.add(next);
+                pairs.push({ old, next, by, ambiguous: true });
+            }
         }
     };
     pass('title', fullTitle);
     pass('bare', bareTitleKey);
     pass('content', contentKey);
-    // keys: the book's entry has every key the file's has (and maybe its own, e.g. Thai keys)
-    const keySets = new Map([...olds, ...news].map(e => { const k = lowerSet(e.key); k.delete(''); return [e, k]; }));
-    const covers = (o, n) => { const have = keySets.get(o); for (const k of keySets.get(n)) if (!have.has(k)) return false; return true; };
+
+    // keys: bidirectional Jaccard overlap (>= 0.5), only when each side has a unique match
+    const similarKeys = (o, n) => jaccard(keySets.get(o), keySets.get(n)) >= 0.5;
     for (const e of news) {
         if (takenNew.has(e) || !keySets.get(e).size) continue;
-        const cands = olds.filter(o => !takenOld.has(o) && covers(o, e));
+        const cands = olds.filter(o => !takenOld.has(o) && similarKeys(o, e));
         if (cands.length !== 1) continue;
-        const rivals = news.filter(n => !takenNew.has(n) && keySets.get(n).size && covers(cands[0], n));
+        const rivals = news.filter(n => !takenNew.has(n) && keySets.get(n).size && similarKeys(cands[0], n));
         if (rivals.length !== 1) continue;
         takenOld.add(cands[0]); takenNew.add(e);
         pairs.push({ old: cands[0], next: e, by: 'keys' });
@@ -1603,18 +1790,33 @@ export function matchEntries(oldList, newList) {
 /**
  * The book's entry with the file's version laid over it. The title stays the book's (it may have been
  * tidied or prefixed here); text and keys come from the file.
- *  - keepKeys: also keep keys the book has and the file does not (e.g. Thai keys added here)
+ *  - keepKeys: keep keys the book has and preserve existing Thai key order (don't resurrect removed keys)
+ *  - keepSecondaryKeys: keep existing secondary keys (defaults to keepKeys)
  *  - keepSettings: keep how the entry fires and where it goes (position, order, on/off …) as in the book
+ *  - keepThaiOrder: keep the book's existing key order first so the first Thai key (glossary) does not shift
  */
-export function updatedEntry(old, next, { keepKeys = true, keepSettings = true } = {}) {
+export function updatedEntry(old, next, { keepKeys = true, keepSecondaryKeys = keepKeys, keepSettings = true, keepThaiOrder = true } = {}) {
     const out = structuredClone(old);
     out.content = String(next.content ?? '');
+    const removedSet = lowerSet(old.extensions?.lore_master_removed_keys);
     const fileKeys = [...(next.key ?? [])];
     if (keepKeys) {
-        const have = lowerSet(fileKeys);
-        out.key = [...fileKeys, ...(old.key ?? []).filter(k => !have.has(String(k).trim().toLowerCase()))];
+        const filteredFile = removedSet.size ? fileKeys.filter(k => !removedSet.has(String(k).trim().toLowerCase())) : fileKeys;
+        if (keepThaiOrder) {
+            const haveOld = lowerSet(old.key);
+            out.key = [...(old.key ?? []), ...filteredFile.filter(k => !haveOld.has(String(k).trim().toLowerCase()))];
+        } else {
+            const haveFile = lowerSet(filteredFile);
+            out.key = [...filteredFile, ...(old.key ?? []).filter(k => !haveFile.has(String(k).trim().toLowerCase()))];
+        }
     } else out.key = fileKeys;
-    out.keysecondary = [...(next.keysecondary ?? [])];
+
+    const fileSec = [...(next.keysecondary ?? [])];
+    if (keepSecondaryKeys) {
+        const haveOldSec = lowerSet(old.keysecondary);
+        out.keysecondary = [...(old.keysecondary ?? []), ...fileSec.filter(k => !haveOldSec.has(String(k).trim().toLowerCase()))];
+    } else out.keysecondary = fileSec;
+
     if (!keepSettings) {
         for (const k of SETTING_FIELDS) if (k in next) out[k] = structuredClone(next[k]);
         const keep = Object.fromEntries([CATEGORY_KEY].filter(k => old.extensions?.[k] !== undefined).map(k => [k, old.extensions[k]]));
@@ -1624,48 +1826,79 @@ export function updatedEntry(old, next, { keepKeys = true, keepSettings = true }
     return out;
 }
 
-/** What `updatedEntry` would change: { content, keysAdded[], keysRemoved[], secondary, settings[] } or null if nothing. */
-export function entryChanges(old, updated) {
-    const content = String(old.content ?? '') !== String(updated.content ?? '');
+/** What `updatedEntry` would change, or null if nothing changed. */
+export function entryChanges(old, updated, next = null) {
+    const content = normEol(old.content) !== normEol(updated.content);
     const before = lowerSet(old.key);
     const after = lowerSet(updated.key);
     const keysAdded = (updated.key ?? []).filter(k => !before.has(String(k).trim().toLowerCase()));
     const keysRemoved = (old.key ?? []).filter(k => !after.has(String(k).trim().toLowerCase()));
-    const secondary = !sameValue([...lowerSet(old.keysecondary)].sort(), [...lowerSet(updated.keysecondary)].sort());
+    const secBefore = lowerSet(old.keysecondary);
+    const secAfter = lowerSet(updated.keysecondary);
+    const secondaryAdded = (updated.keysecondary ?? []).filter(k => !secBefore.has(String(k).trim().toLowerCase()));
+    const secondaryRemoved = (old.keysecondary ?? []).filter(k => !secAfter.has(String(k).trim().toLowerCase()));
+    const secondary = secondaryAdded.length > 0 || secondaryRemoved.length > 0;
     const settings = [...new Set(SETTING_FIELDS.filter(k => !sameValue(old[k] ?? ENTRY_DEFAULTS[k], updated[k] ?? ENTRY_DEFAULTS[k])).map(settingLabel))];
+    // Warn if keeping old selectiveLogic while pulling in new secondary keys whose source used a different selectiveLogic
+    const logicMismatch = !!(next && secondary && (updated.keysecondary?.length ?? 0) > 0
+        && (old.selectiveLogic ?? 0) !== (next.selectiveLogic ?? 0)
+        && (updated.selectiveLogic ?? 0) === (old.selectiveLogic ?? 0));
+    const recursionReset = !!(old.preventRecursion && !updated.preventRecursion);
+    const firstThai = list => (list ?? []).find(k => THAI.test(k) && !parseRegexKey(k)) ?? '';
+    const thaiKeyChanged = firstThai(old.key) !== firstThai(updated.key)
+        || keysAdded.some(k => THAI.test(k)) || keysRemoved.some(k => THAI.test(k));
     return content || keysAdded.length || keysRemoved.length || secondary || settings.length
-        ? { content, keysAdded, keysRemoved, secondary, settings } : null;
+        ? { content, keysAdded, keysRemoved, secondary, secondaryAdded, secondaryRemoved, settings, logicMismatch, recursionReset, thaiKeyChanged }
+        : null;
 }
 
 /**
  * Everything the update could do, one row each.
  * kind: new (only in the file) · changed · same · gone (only in the book). `take` is the suggested pick:
- * add new ones, update changed ones, keep (do not delete) the ones the file no longer has.
+ * add new ones, update unambiguous changed ones (never auto-tick key-only or ambiguous duplicate matches),
+ * and keep (do not delete) the ones the file no longer has.
  */
 export function planUpdate(match, opts = {}) {
     const rows = [];
-    for (const { old, next, by } of match.pairs) {
+    for (const { old, next, by, ambiguous } of match.pairs) {
         const updated = updatedEntry(old, next, opts);
-        const ch = entryChanges(old, updated);
-        rows.push({ id: `u${old.uid}`, kind: ch ? 'changed' : 'same', old, next, updated, by, changes: ch, take: !!ch });
+        const ch = entryChanges(old, updated, next);
+        const autoTake = !!ch && by !== 'keys' && !ambiguous && !ch.logicMismatch;
+        rows.push({ id: `u${old.uid}`, kind: ch ? 'changed' : 'same', old, next, updated, by, ambiguous: !!ambiguous, changes: ch, take: autoTake });
     }
-    match.added.forEach((next, i) => rows.push({ id: `n${i}`, kind: 'new', next, take: true }));
+    const seenNewIds = new Map();
+    for (const next of match.added) {
+        const sig = `${String(next.comment ?? '')}\0${normEol(next.content)}\0${(next.key ?? []).join(',')}`;
+        const base = `n_${stableHash(sig)}`;
+        const count = seenNewIds.get(base) ?? 0;
+        seenNewIds.set(base, count + 1);
+        const id = count ? `${base}_${count}` : base;
+        rows.push({ id, kind: 'new', next, take: true });
+    }
     for (const old of match.gone) rows.push({ id: `g${old.uid}`, kind: 'gone', old, take: false });
     return rows;
 }
 
 /**
- * The book after the picked rows: changed entries updated in place, gone ones deleted,
+ * The book after the picked rows: changed entries updated in place, gone ones deleted (and pruned from originalData),
  * new ones appended at the end in the file's order. Returns a new world; `world` is not touched.
  */
 export function applyUpdate(world, rows, template = ENTRY_DEFAULTS) {
     const out = structuredClone(world);
     out.entries ??= {};
     const counts = { updated: 0, added: 0, removed: 0 };
+    const removedUids = new Set();
     for (const r of rows) {
         if (!r.take) continue;
         if (r.kind === 'changed') { out.entries[r.old.uid] = structuredClone(r.updated); counts.updated++; }
-        if (r.kind === 'gone' && out.entries[r.old.uid]) { delete out.entries[r.old.uid]; counts.removed++; }
+        if (r.kind === 'gone' && out.entries[r.old.uid]) {
+            delete out.entries[r.old.uid];
+            removedUids.add(Number(r.old.uid));
+            counts.removed++;
+        }
+    }
+    if (removedUids.size && Array.isArray(out.originalData?.entries)) {
+        out.originalData.entries = out.originalData.entries.filter(x => !removedUids.has(Number(x.id)));
     }
     for (const r of rows) {
         if (!r.take || r.kind !== 'new') continue;

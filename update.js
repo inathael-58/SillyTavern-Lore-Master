@@ -27,11 +27,13 @@ const U = {
     match: null,
     rows: [],
     keepKeys: true,
+    keepSecondaryKeys: true,
+    keepThaiOrder: true,
     keepSettings: true,
     open: new Set(['changed', 'new']),
     expand: new Set(),      // row ids showing their text / differences
     phase: 'review',        // review | saving | done
-    done: null,             // { counts, backup }
+    done: null,             // { counts, backup, thaiChanged }
 };
 
 /**
@@ -54,7 +56,7 @@ export async function startUpdate(book, file) {
     return true;
 }
 
-const opts = () => ({ keepKeys: U.keepKeys, keepSettings: U.keepSettings });
+const opts = () => ({ keepKeys: U.keepKeys, keepSecondaryKeys: U.keepSecondaryKeys, keepThaiOrder: U.keepThaiOrder, keepSettings: U.keepSettings });
 /** Pair the entries again (the book was reloaded or edited) or just re-plan (an option changed). */
 function plan({ rematch = false } = {}) {
     if (rematch || !U.match) { U.data = St.cur.data; U.match = matchEntries(entriesOf(St.cur.data), U.entries); }
@@ -108,6 +110,8 @@ function reviewView() {
       </div>
       <div class="lm_card lm_settings">
         <div class="lm_setrow"><div class="lm_grow"><b>เก็บคีย์ที่มีแต่ในเล่มเดิม</b><small>เช่น คีย์ไทยที่เพิ่มเอง · ปิด = ใช้คีย์ตามไฟล์อย่างเดียว</small></div>${switchHtml('data-act="u-opt" data-k="keepKeys"', U.keepKeys)}</div>
+        ${U.keepKeys ? `<div class="lm_setrow"><div class="lm_grow"><b>คงลำดับคีย์ไทยเดิม</b><small>เอาคีย์เดิมขึ้นก่อน เพื่อไม่ให้คีย์ไทยตัวแรกที่ใช้อ้างอิงในอภิธานชื่อเปลี่ยน</small></div>${switchHtml('data-act="u-opt" data-k="keepThaiOrder"', U.keepThaiOrder)}</div>` : ''}
+        <div class="lm_setrow"><div class="lm_grow"><b>เก็บคีย์รองของเล่มเดิม</b><small>รวมคีย์รองจากไฟล์เข้ากับของเดิมแทนการเขียนทับ · ปิด = ใช้คีย์รองตามไฟล์</small></div>${switchHtml('data-act="u-opt" data-k="keepSecondaryKeys"', U.keepSecondaryKeys)}</div>
         <div class="lm_setrow"><div class="lm_grow"><b>เก็บการตั้งค่าของเล่มเดิม</b><small>ตำแหน่ง order เปิด/ปิด ติดตลอด ลูกโซ่ ฯลฯ ที่ปรับหรือซ่อมไว้ · ปิด = ใช้ค่าตามไฟล์</small></div>${switchHtml('data-act="u-opt" data-k="keepSettings"', U.keepSettings)}</div>
       </div>
       ${GROUPS.map(([k, ic, label, hint]) => group(k, ic, label, hint, by(k))).join('')}
@@ -145,12 +149,21 @@ function row(r) {
         if (c.content) bits.push(`เนื้อหา ≈${fmt(estTokens(r.old.content))} → ≈${fmt(estTokens(r.updated.content))} โทเคน`);
         if (c.keysAdded.length) bits.push(`คีย์ใหม่ ${c.keysAdded.length}`);
         if (c.keysRemoved.length) bits.push(`ตัดคีย์ ${c.keysRemoved.length}`);
-        if (c.secondary) bits.push('คีย์รอง');
+        if (c.secondary) {
+            const sb = [];
+            if (c.secondaryAdded?.length) sb.push(`+${c.secondaryAdded.length}`);
+            if (c.secondaryRemoved?.length) sb.push(`-${c.secondaryRemoved.length}`);
+            bits.push(`คีย์รอง${sb.length ? ` ${sb.join(' / ')}` : ''}`);
+        }
         if (c.settings.length) bits.push(`ตั้งค่า: ${c.settings.join(', ')}`);
+        if (c.logicMismatch) bits.push('เงื่อนไขคีย์รองไม่ตรงกับไฟล์ (ตรวจก่อนติ๊ก)');
+        if (c.recursionReset) bits.push('จะปิด Prevent further recursion');
         note = bits.join(' · ');
     } else if (r.kind === 'new') note = `≈${fmt(estTokens(r.next.content))} โทเคน · คีย์: ${(r.next.key ?? []).slice(0, 4).join(', ') || 'ไม่มี'}${(r.next.key ?? []).length > 4 ? ' …' : ''}`;
     else if (r.kind === 'gone') note = `≈${fmt(estTokens(r.old.content))} โทเคน${r.old.disable ? ' · ปิดอยู่' : ''}`;
     if (r.by && r.by !== 'title' && r.kind !== 'new') note += `${note ? ' · ' : ''}${BY[r.by]}`;
+    if (r.ambiguous) note += `${note ? ' · ' : ''}ชื่อซ้ำ (ไม่ติ๊กให้อัตโนมัติ)`;
+    else if (r.by === 'keys') note += `${note ? ' · ' : ''}ไม่ติ๊กให้อัตโนมัติ`;
     const fileName = r.next && r.old && nameOf(r.next) !== nameOf(r.old) ? `<span class="lm_oold lm_osame">ในไฟล์: ${esc(nameOf(r.next))}</span>` : '';
     return `
     <div class="lm_urow ${pickable && !r.take ? 'lm_oskip' : ''}">
@@ -184,6 +197,9 @@ function detail(r) {
     const kept = U.keepKeys ? (r.old.key ?? []).filter(k => !(r.next.key ?? []).some(n => String(n).trim().toLowerCase() === String(k).trim().toLowerCase())) : [];
     return `
     <div class="lm_udetail">
+      ${c.logicMismatch ? `<div class="lm_warn">${icon('fa-triangle-exclamation')} เงื่อนไขคีย์รอง (selectiveLogic) ของเล่มเดิมต่างจากไฟล์ใหม่ แต่กำลังดึงคีย์รองจากไฟล์เข้ามา อาจทำให้เงื่อนไขกลับด้าน (เช่น NOT_ANY กับคีย์ที่ตั้งใจใช้ AND_ANY)</div>` : ''}
+      ${c.recursionReset ? `<div class="lm_warn">${icon('fa-triangle-exclamation')} ไฟล์ใหม่ปิด “Prevent further recursion” ไว้ ซึ่งอาจทำให้ลูกโซ่ recursion กลับมาติดซ้ำ</div>` : ''}
+      ${r.ambiguous ? `<div class="lm_warn">${icon('fa-triangle-exclamation')} มีหลายเอนทรีชื่อซ้ำกัน ตรวจสอบให้แน่ใจว่าจับคู่ถูกตัวก่อนติ๊ก</div>` : ''}
       ${c.keysAdded.length || c.keysRemoved.length || kept.length ? `
         <div class="lm_ukeys">
           ${c.keysAdded.length ? `<div><small>คีย์ใหม่จากไฟล์</small><div class="lm_keys">${keyChips(c.keysAdded, 'lm_kadd')}</div></div>` : ''}
@@ -199,7 +215,7 @@ function detail(r) {
 }
 
 function doneView() {
-    const { counts, backup } = U.done;
+    const { counts, backup, thaiChanged } = U.done;
     const parts = [counts.updated && `อัปเดต ${counts.updated}`, counts.added && `เพิ่ม ${counts.added}`, counts.removed && `ลบ ${counts.removed}`].filter(Boolean);
     return `
       <div class="lm_card lm_done lm_center">
@@ -207,8 +223,10 @@ function doneView() {
         <h3>อัปเดต “${esc(U.book)}” แล้ว</h3>
         <p>${parts.join(' · ')} เอนทรี</p>
         <p class="lm_dim">เล่มยังผูกกับ Global การ์ด และแชทเหมือนเดิม${backup ? ' · สำรองเล่มก่อนอัปเดตไว้ในเบราว์เซอร์นี้แล้ว' : ''}</p>
+        ${thaiChanged ? `<div class="lm_warn">${icon('fa-spell-check')} มีการเปลี่ยนแปลงคีย์ภาษาไทย ควรอัปเดตอภิธานชื่อให้ตรงกัน</div>` : ''}
         <div class="lm_row lm_wrap lm_centerrow">
           <button class="lm_btn lm_primary" data-act="u-close">${icon('fa-book-open')} กลับไปที่เล่ม</button>
+          ${thaiChanged ? `<button class="lm_btn" data-act="u-glossary">${icon('fa-spell-check')} อัปเดตอภิธานชื่อ</button>` : ''}
           ${backup ? `<button class="lm_btn" data-act="u-restore">${icon('fa-clock-rotate-left')} กู้เล่มเดิมคืน</button>` : ''}
         </div>
       </div>`;
@@ -239,11 +257,12 @@ async function apply() {
             backup = false;
             if (!await confirmBox({ title: 'สำรองไม่สำเร็จ', text: `${esc(e?.message ?? e)}<br>บันทึกต่อโดยไม่มีสำรองไหม`, ok: 'บันทึกต่อ', danger: true })) { U.phase = 'review'; shell.render(); return; }
         }
+        const thaiChanged = take.some(r => r.kind === 'changed' && r.changes?.thaiKeyChanged);
         const { world, counts } = applyUpdate(book.data, U.rows, St.template());
         book.data = world;
         await St.touch(true);
         if (book.error) throw new Error(book.error);
-        U.done = { counts, backup };
+        U.done = { counts, backup, thaiChanged };
         U.phase = 'done';
         toast.success(`อัปเดต “${book.name}” แล้ว`, 'Lore Master');
     } catch (e) {
@@ -277,6 +296,13 @@ act('click', {
     'u-cancel': () => { reset(); back(); },
     'u-close': () => { reset(); back(); },
     'u-restore': () => restore(),
+    'u-glossary': async () => {
+        try {
+            const n = await St.updateGlossary(U.book);
+            toast.success(n ? `อัปเดตอภิธานชื่อแล้ว (${n} ชื่อ)` : 'ไม่มีคีย์ไทยเหลือให้สร้างอภิธานชื่อ');
+            if (U.done) { U.done.thaiChanged = false; shell.render(); }
+        } catch (e) { toast.error(String(e?.message ?? e), 'อัปเดตอภิธานชื่อไม่สำเร็จ'); }
+    },
     'u-exp': el => { const id = el.dataset.id; if (!U.expand.delete(id)) U.expand.add(id); shell.render(); },
     'u-all': el => { for (const r of U.rows) if (r.kind === el.dataset.kind) r.take = el.dataset.v === '1'; shell.render(); },
 });

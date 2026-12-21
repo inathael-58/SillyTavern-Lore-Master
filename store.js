@@ -5,6 +5,8 @@
 
 import * as WI from '../../../world-info.js';
 import { entriesOf, bookStats, newEntry, ENTRY_DEFAULTS, upsertGlossaryList, glossaryLines } from './lib.js';
+import { settings, save as savePrefs } from './prefs.js';
+import { backupRename } from './backup.js';
 
 const LOG = '[LoreMaster]';
 export const ctx = () => SillyTavern.getContext();
@@ -115,35 +117,52 @@ export function touch(now = false) {
     if (now) return flush();
     cur.timer = setTimeout(flush, 700);
 }
+let flushPromise = null;
+const ownSaves = new Map(); // book name -> timestamp of last own flush
+
 export async function flush() {
+    if (flushPromise) {
+        await flushPromise;
+        if (!cur || !cur.dirty) return;
+    }
     if (!cur || !cur.dirty) return;
     const book = cur;
-    clearTimeout(book.timer);
-    book.dirty = false;
-    book.saving = true;
-    emit();
-    try {
-        await WI.saveWorldInfo(book.name, structuredClone(book.data), true);
-        statCache.set(book.name, bookStats(book.data));
-        book.savedAt = Date.now();
-        book.error = '';
-        try { WI.reloadEditor?.(book.name); } catch { /* ST editor not on this book */ }
-    } catch (e) {
-        console.error(LOG, 'save failed', e);
-        book.error = String(e?.message ?? e);
-        book.dirty = true;
-    } finally {
-        book.saving = false;
-        emit();
-    }
+    flushPromise = (async () => {
+        while (book.dirty) {
+            clearTimeout(book.timer);
+            book.dirty = false;
+            book.saving = true;
+            emit();
+            try {
+                ownSaves.set(book.name, Date.now());
+                await WI.saveWorldInfo(book.name, structuredClone(book.data), true);
+                ownSaves.set(book.name, Date.now());
+                statCache.set(book.name, bookStats(book.data));
+                book.savedAt = Date.now();
+                book.error = '';
+                try { WI.reloadEditor?.(book.name); } catch { /* ST editor not on this book */ }
+            } catch (e) {
+                console.error(LOG, 'save failed', e);
+                book.error = String(e?.message ?? e);
+                book.dirty = true;
+                break;
+            } finally {
+                book.saving = false;
+                emit();
+            }
+        }
+    })();
+    try { await flushPromise; } finally { flushPromise = null; }
 }
 /** Re-read the open book after someone else (ST's own editor, another tab) changed it. */
-export async function reloadIfOpen(name) {
+export async function reloadIfOpen(name, { fromEvent = false } = {}) {
     if (!cur || cur.name !== name || cur.dirty || cur.saving) return false;
+    if (fromEvent && Date.now() - (ownSaves.get(name) ?? 0) < 2000) return false;
     const data = await WI.loadWorldInfo(name);
     if (!data) return false;
+    data.entries ??= {};
+    if (fromEvent && JSON.stringify(data) === JSON.stringify(cur.data)) return false;
     cur.data = structuredClone(data);
-    cur.data.entries ??= {};
     return true;
 }
 
@@ -285,12 +304,25 @@ export async function renameBook(oldName, newName) {
 
     await WI.saveWorldInfo(newName, data, true);
     await WI.updateWorldInfoList?.();
-    await WI.deleteWorldInfo(oldName);
-    statCache.delete(oldName);
     statCache.set(newName, bookStats(data));
 
+    // Re-point every card and link BEFORE deleting oldName, so a partial failure keeps oldName intact
+    const cc = currentChar();
+    const failedCards = [];
+    for (const { ch, chid } of cards) {
+        try {
+            if (cc && String(cc.chid) === String(chid)) { await WI.charUpdatePrimaryWorld(newName); continue; }
+            await mergeCard(ch, { data: { extensions: { world: newName } } });
+        } catch (e) {
+            failedCards.push(`${ch.name}: ${e?.message ?? e}`);
+        }
+    }
+    if (failedCards.length) {
+        throw new Error(`ย้ายลิงก์การ์ดไม่ครบ ยังไม่ลบ “${oldName}”: ${failedCards.join(', ')}`);
+    }
+
     for (const e of WI.world_info?.charLore ?? []) e.extraBooks = (e.extraBooks ?? []).map(b => (b === oldName ? newName : b));
-    if (wasGlobal) setGlobal(newName, true);
+    if (wasGlobal) { setGlobal(newName, true); setGlobal(oldName, false); }
     if (wasChat) await setChatBook(newName);
     if (wasPersona && pu) {
         pu.persona_description_lorebook = newName;
@@ -298,12 +330,18 @@ export async function renameBook(oldName, newName) {
         if (d) d.lorebook = newName;
     }
     for (const d of Object.values(pu?.persona_descriptions ?? {})) if (d?.lorebook === oldName) d.lorebook = newName;
-    const cc = currentChar();
-    for (const { ch, chid } of cards) {
-        if (cc && String(cc.chid) === String(chid)) { await WI.charUpdatePrimaryWorld(newName); continue; }
-        await mergeCard(ch, { data: { extensions: { world: newName } } });
+
+    const s = settings();
+    if (s.caps && Object.prototype.hasOwnProperty.call(s.caps, oldName)) {
+        s.caps[newName] = s.caps[oldName];
+        delete s.caps[oldName];
+        savePrefs();
     }
+    await backupRename(oldName, newName).catch(e => console.warn(LOG, 'backup rename failed', e));
     c.saveSettingsDebounced();
+
+    await WI.deleteWorldInfo(oldName);
+    statCache.delete(oldName);
     if (cur?.name === oldName) cur.name = newName;
     return newName;
 }

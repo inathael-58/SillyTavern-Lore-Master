@@ -72,10 +72,17 @@ export function viewSettings() {
 
         <h3 class="lm_h">${icon('fa-shield-halved')} จำกัดเอนทรีต่อเทิร์น</h3>
         <div class="lm_card">
-          ${caps.length ? caps.map(([n, c]) => `
+          ${caps.length ? caps.map(([n, c]) => {
+              const st = St.statsFor(n, () => shell.render());
+              const capNum = Number(c) || 0;
+              const starves = st && !st.error && capNum > 0 && st.constant >= capNum;
+              const kw = st ? Math.max(0, st.on - st.constant) : 0;
+              return `
             <div class="lm_caprow"><span class="lm_grow lm_minw0">${esc(n)}</span>
               <input type="number" min="1" max="99" class="lm_input lm_num" data-act="s-cap" data-name="${esc(n)}" value="${c}">
-              <button class="lm_icon" data-act="s-capx" data-name="${esc(n)}" aria-label="เลิกจำกัด">${icon('fa-xmark')}</button></div>`).join('')
+              <button class="lm_icon" data-act="s-capx" data-name="${esc(n)}" aria-label="เลิกจำกัด">${icon('fa-xmark')}</button></div>
+            ${starves ? `<div class="lm_warn">${icon('fa-triangle-exclamation')} เล่มนี้มีเอนทรีติดตลอด ${st.constant} ตัว แต่จำกัดไว้ ${capNum} ตัว เอนทรีคีย์เวิร์ดทั้งหมด (${kw} ตัว) จะถูกตัดทิ้งทุกเทิร์น ควรตั้งมากกว่า ${st.constant} หรือเลิกจำกัด</div>` : ''}`;
+          }).join('')
             : '<div class="lm_dim">ยังไม่มีเล่มที่จำกัด</div>'}
           <button class="lm_btn lm_mt" data-act="s-capadd">${icon('fa-plus')} จำกัดเล่ม…</button>
           <div class="lm_hint">ถ้าเล่มนั้นติดเกินจำนวนนี้ในเทิร์นเดียว จะตัดตัวที่ติดทีหลังสุด (order ต่ำ / ติดจากลูกโซ่) ทิ้งก่อน เอนทรีติดตลอดไม่ถูกตัด ทำงานเฉพาะเครื่องที่ลง Lore Master</div>
@@ -320,7 +327,7 @@ act('change', {
         St.writeGlobal(def, def.type === 'check' ? el.checked : Number(el.value));
         shell.render();
     },
-    's-cap': el => { settings().caps[el.dataset.name] = Math.max(1, Number(el.value) || 1); save(); },
+    's-cap': el => { settings().caps[el.dataset.name] = Math.max(1, Number(el.value) || 1); save(); shell.render(); },
 });
 
 act('input', {

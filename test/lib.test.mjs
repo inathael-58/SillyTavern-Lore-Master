@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     detectFormat, readLorebook, mergeBooks, toWorld, cleanKeys, titleParts, splitCategory, categorize, CATEGORY_KEY, parseOrganizePlan, parseOrganizeReply, organizeRequest, keyMatches, firingKey,
-    simulate, diagnose, applyChanges, overCap, estTokens, LOGIC, POSITION,
+    simulate, diagnose, applyChanges, overCap, capVsConstants, estTokens, LOGIC, POSITION,
     entryStatus, entriesOf, freeUid, newEntry, keyWarnings, entryWarnings, entryMatches, positionShort, bookStats, SORTS,
     parseJsonLoose, properNames, collectNames, deriveNames, nameRequest, parseNameReply, entrySuggestions, preferThaiKey, vetThaiKey, glossaryLines, glossaryContent, parseGlossary, upsertGlossaryList,
     isGlossary, pickGlossary, condenseRequest, cleanCondensed, LONG_TOKENS,
@@ -185,11 +185,11 @@ test('chained merges follow the entry that was merged away', () => {
     assert.deepEqual(out[0].key, ['c', 'b', 'a']);
 });
 
-test('constant overload is reported, keeping the smallest one on', () => {
+test('constant overload is reported without blindly auto-ticking constants off', () => {
     const es = readLorebook([0, 1, 2, 3].map(i => jan(i, `C${i}`, [`k${i}`], 'x'.repeat(100 * (i + 1)), { constant: true }))).entries;
     const issue = diagnose(es, {}).find(i => i.id === 'constant');
     assert.equal(issue.severity, 'high');
-    assert.deepEqual(issue.changes.map(c => c.checked), [false, true, true, true]);
+    assert.deepEqual(issue.changes.map(c => c.checked), [false, false, false, false]);
 });
 
 test('Risu decorators are found and stripped', () => {
@@ -807,7 +807,7 @@ test('updatedEntry keeps the title, own keys and settings unless told otherwise'
     assert.equal(u.uid, 7);
     assert.equal(u.comment, '[NPC] Cody');
     assert.equal(u.content, 'new');
-    assert.deepEqual(u.key, ['cody', 'Cody Hart', 'โคดี้']);
+    assert.deepEqual(u.key, ['Cody', 'โคดี้', 'Cody Hart']);
     assert.deepEqual(u.keysecondary, ['ball']);
     assert.equal(u.selective, true);
     assert.equal(u.order, 250);
@@ -862,3 +862,182 @@ test('textDiff marks the changed sentence inside a paragraph', () => {
     assert.deepEqual(textDiff('', 'new'), [{ op: 'add', text: 'new' }]);
     assert.deepEqual(textDiff('same', 'same'), [{ op: 'same', text: 'same' }]);
 });
+
+test('capVsConstants detects when per-turn cap starves keyword entries', () => {
+    const es = [
+        { uid: 0, constant: true, disable: false },
+        { uid: 1, constant: true, disable: false },
+        { uid: 2, constant: true, disable: true },
+        { uid: 3, constant: false, disable: false },
+    ];
+    assert.deepEqual(capVsConstants(es, 2), { cap: 2, constants: 2, keywords: 1, starvesKeywords: true });
+    assert.deepEqual(capVsConstants(es, 3), { cap: 3, constants: 2, keywords: 1, starvesKeywords: false });
+    assert.equal(capVsConstants(es, 0).starvesKeywords, false);
+});
+
+test('toWorld preserves UIDs, displayIndex, top-level metadata, and prunes originalData on overwrite', () => {
+    const baseWorld = {
+        name: 'MyBook',
+        customMeta: { v: 2 },
+        originalData: { entries: [{ id: 10, name: 'Keep' }, { id: 20, name: 'Deleted' }] },
+        entries: {
+            10: stEntry(10, 'Keep', ['k'], 'body', { displayIndex: 7 }),
+            20: stEntry(20, 'Deleted', ['d'], 'old', { displayIndex: 8 }),
+        },
+    };
+    const entries = [
+        { ...stEntry(10, 'Keep', ['k'], 'edited', { displayIndex: 7 }), _src: 'MyBook' },
+        { comment: 'NewOne', key: ['n'], content: 'fresh' }, // no uid
+    ];
+    const out = toWorld(entries, { baseWorld, preserveUids: true });
+    assert.equal(out.name, 'MyBook');
+    assert.deepEqual(out.customMeta, { v: 2 });
+    assert.equal(out.entries[10].uid, 10);
+    assert.equal(out.entries[10].displayIndex, 7);
+    assert.equal(out.entries[20], undefined);
+    // New entry gets a free UID > max existing (20 -> 21)
+    assert.equal(out.entries[21].comment, 'NewOne');
+    assert.deepEqual(out.originalData.entries.map(x => x.id), [10]);
+});
+
+test('matchEntries handles ambiguous duplicates, numeric/category prefixes, and bidirectional Jaccard keys', () => {
+    // Numeric prefixes (1) vs (2) and explicit different categories [NPC] vs [Location] do not collide
+    const old1 = [
+        stEntry(0, '(1) Cody', ['c1'], 'first'),
+        stEntry(1, '[NPC] Cody', ['npc'], 'person'),
+    ];
+    const next1 = [
+        stEntry(0, '(2) Cody', ['c2'], 'second'),
+        stEntry(1, '[Location] Cody', ['loc'], 'place'),
+    ];
+    const m1 = matchEntries(old1, next1);
+    assert.equal(m1.pairs.length, 0);
+
+    // Ambiguous duplicate titles are flagged and never auto-ticked in planUpdate
+    const old2 = [stEntry(0, 'Rule', ['a'], 'old 1'), stEntry(1, 'Rule', ['b'], 'old 2')];
+    const next2 = [stEntry(0, 'Rule', ['b'], 'new 2'), stEntry(1, 'Rule', ['a'], 'new 1')];
+    const m2 = matchEntries(old2, next2);
+    assert.equal(m2.pairs.length, 2);
+    assert.ok(m2.pairs.every(p => p.ambiguous));
+    const rows2 = planUpdate(m2);
+    assert.ok(rows2.every(r => r.take === false));
+
+    // Bidirectional Jaccard: 1 new key added still pairs (2/3 >= 0.5), but 1/10 overlap does not; keys match is never auto-ticked
+    const old3 = [
+        stEntry(0, 'OldName', ['alpha', 'beta'], 'x'),
+        stEntry(1, 'ManyKeys', ['k1', 'k2', 'k3', 'k4', 'k5'], 'y'),
+    ];
+    const next3 = [
+        stEntry(0, 'Renamed', ['alpha', 'beta', 'gamma'], 'x2'),
+        stEntry(1, 'Unrelated', ['k1'], 'z'),
+    ];
+    const m3 = matchEntries(old3, next3);
+    assert.deepEqual(m3.pairs.map(p => [p.old.uid, p.next.uid, p.by]), [[0, 0, 'keys']]);
+    const rows3 = planUpdate(m3);
+    assert.equal(rows3.find(r => r.id === 'u0').take, false, 'key-only matches are never auto-ticked');
+});
+
+test('updatedEntry preserves secondary keys, Thai key order, removed keys, and detects selectiveLogic mismatch', () => {
+    const old = stEntry(1, 'Hero', ['Hero', 'ฮีโร่', 'พระเอก'], 'old', {
+        keysecondary: ['sword'],
+        selectiveLogic: 1, // NOT_ANY
+        extensions: { lore_master_removed_keys: ['junk'] },
+    });
+    const next = stEntry(0, 'Hero', ['junk', 'พระเอกใหม่', 'Hero'], 'new', {
+        keysecondary: ['shield'],
+        selectiveLogic: 0, // AND_ANY
+    });
+    const u = updatedEntry(old, next, { keepKeys: true, keepSecondaryKeys: true, keepSettings: true, keepThaiOrder: true });
+    assert.ok(!u.key.includes('junk'), 'intentionally removed key is not resurrected');
+    assert.equal(u.key.find(k => /[\u0E00-\u0E7F]/.test(k)), 'ฮีโร่', 'first Thai key order preserved');
+    assert.deepEqual(u.keysecondary, ['sword', 'shield']);
+    const ch = entryChanges(old, u, next);
+    assert.deepEqual(ch.secondaryAdded, ['shield']);
+    assert.deepEqual(ch.secondaryRemoved, []);
+    assert.equal(ch.logicMismatch, true);
+    assert.equal(ch.thaiKeyChanged, true);
+});
+
+test('entryChanges normalizes CRLF, canonicalizes objects, tracks characterFilter, and applyUpdate prunes originalData', () => {
+    const old = stEntry(5, 'A', ['a'], 'line1\r\nline2', { characterFilter: { isExclude: false, names: ['X'] } });
+    const same = stEntry(5, 'A', ['a'], 'line1\nline2', { characterFilter: { names: ['X'], isExclude: false } });
+    assert.equal(entryChanges(old, same), null, 'CRLF and object key order do not cause false diffs');
+
+    const diffFilter = stEntry(5, 'A', ['a'], 'line1\nline2', { characterFilter: { isExclude: true, names: ['X'] } });
+    assert.ok(entryChanges(old, diffFilter).settings.includes('กรองตัวละคร'));
+
+    const world = {
+        entries: { 5: old },
+        originalData: { entries: [{ id: 5, name: 'A' }, { id: 9, name: 'Keep' }] },
+    };
+    const rows = planUpdate(matchEntries(entriesOf(world), [stEntry(0, 'BrandNew', ['b'], 'hi')]));
+    assert.ok(rows.find(r => r.kind === 'new').id.startsWith('n_'), 'stable hashed id for new rows');
+    rows.find(r => r.kind === 'gone').take = true;
+    const { world: out } = applyUpdate(world, rows);
+    assert.deepEqual(out.originalData.entries.map(x => x.id), [9]);
+});
+
+test('cleanCondensed, parseTranslation, and applyTranslation preserve all macros and title prefixes', () => {
+    const orig = `Intro with {{char}}, {{user}}, {{outlet::status}}, {{getvar::hp}}, and <BOT> / <USER>. ${'Detail '.repeat(40)}`;
+    const kept = `Short with {{char}}, {{user}}, {{outlet::status}}, {{getvar::hp}}, <BOT>, <USER>. ${'Fact '.repeat(12)}`.trim();
+    assert.equal(cleanCondensed(kept, orig), kept);
+    assert.equal(cleanCondensed(kept.replace('{{outlet::status}}', ''), orig), null, 'dropped colon macro');
+    assert.equal(cleanCondensed(kept.replace('<BOT>', ''), orig), null, 'dropped <BOT>');
+
+    const e = { uid: 1, comment: '[NPC] 김민준', key: ['김민준'], content: '카페 바리스타 {{outlet::box}} <USER>입니다.' };
+    const goodTr = '<title>Kim Minjun</title>\n<keys>\nKim Minjun\n</keys>\n<secondary>\n</secondary>\n<names>\n</names>\n<content>\nA café barista {{outlet::box}} <USER>.\n</content>';
+    assert.equal(parseTranslation(goodTr, e).comment, 'Kim Minjun');
+    assert.throws(() => parseTranslation(goodTr.replace('{{outlet::box}}', ''), e), /outlet::box/);
+    assert.throws(() => parseTranslation(goodTr.replace('<USER>', ''), e), /<USER>/);
+
+    const applied = applyTranslation(e, { comment: 'Kim Minjun', key: ['Kim Minjun', '123', '{{char}}'], keysecondary: [], content: 'Barista' });
+    assert.equal(applied.comment, '[NPC] Kim Minjun', 'preserves leading [NPC] prefix');
+    assert.deepEqual(applied.key, ['Kim Minjun'], 'filters out warning keys when good keys exist');
+});
+
+test('diagnose avoids auto-ticking suffix-only dupes, conflicting selectiveLogic, delayUntilRecursion sources, and non-owner char names', () => {
+    const dupes = [
+        { ...stEntry(0, 'North Gate', ['North Gate'], 'Short gate.'), _src: 'BookA' },
+        { ...stEntry(1, 'Old North Gate', ['Old North Gate'], 'Longer description of the old north gate.'), _src: 'BookB' },
+        { ...stEntry(2, 'Magic System', ['magic'], 'Short.', { keysecondary: ['fire'], selectiveLogic: 0 }), _src: 'BookA' },
+        { ...stEntry(3, 'Magic System', ['magic'], 'Longer magic system text.', { keysecondary: ['ice'], selectiveLogic: 1 }), _src: 'BookB' },
+    ];
+    const dupIssue = diagnose(dupes, {}).find(i => i.id === 'dupes');
+    assert.equal(dupIssue.changes.length, 2);
+    assert.ok(dupIssue.changes.every(c => c.checked === false), 'neither suffix-only nor conflicting selectiveLogic is auto-ticked');
+
+    const rec = [
+        stEntry(0, 'Trigger', ['trigger'], 'Mentions HiddenSecret in text.'),
+        stEntry(1, 'Hidden', ['HiddenSecret'], 'Secret lore.', { delayUntilRecursion: 1 }),
+    ];
+    const recIssue = diagnose(rec, { recursive: true }).find(i => i.id === 'recursion');
+    assert.equal(recIssue.changes.length, 1);
+    assert.equal(recIssue.changes[0].checked, false, 'delayUntilRecursion trigger source is not auto-ticked');
+
+    const ev = [stEntry(0, 'Other Char', ['Cody Dawson', 'Bears'], 'body')];
+    const evIssue = diagnose(ev, { names: { char: 'Cody Dawson' }, bookBelongsToChar: false }).find(i => i.id === 'everywhere');
+    assert.equal(evIssue.changes[0].checked, false, 'global/other book does not auto-tick open chat char name');
+});
+
+test('glossary preserves custom settings on refresh, separates sub-topics, and matches Thai on word boundaries', () => {
+    const es = [
+        stEntry(0, 'Cody — Childhood', ['Cody', 'วัยเด็กโคดี้'], 'x'),
+        stEntry(1, 'Cody — Stats', ['Cody', 'สถิติโคดี้'], 'y'),
+    ];
+    const lines = glossaryLines(es);
+    assert.equal(lines.length, 2);
+    const withG = upsertGlossaryList(es);
+    const g = withG.find(isGlossary);
+    g.order = 42;
+    g.position = POSITION.after;
+    g.disable = true;
+    const refreshed = upsertGlossaryList(withG);
+    const g2 = refreshed.find(isGlossary);
+    assert.equal(g2.order, 42);
+    assert.equal(g2.position, POSITION.after);
+    assert.equal(g2.disable, true);
+
+    assert.deepEqual(pickGlossary([{ en: 'Ka', th: 'กา' }], { text: 'การบ้าน' }), [], 'does not match กา inside การบ้าน');
+    assert.deepEqual(pickGlossary([{ en: 'Dana', th: 'ดาน่า' }], { text: 'ดาน่ายิ้ม' }).map(l => l.en), ['Dana']);
+});
+
