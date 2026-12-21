@@ -4,7 +4,7 @@
  */
 
 import * as WI from '../../../world-info.js';
-import { entriesOf, bookStats, newEntry, ENTRY_DEFAULTS, upsertGlossaryList, glossaryLines } from './lib.js';
+import { entriesOf, bookStats, newEntry, ENTRY_DEFAULTS, upsertGlossaryList, glossaryLines, sameValue } from './lib.js';
 import { settings, save as savePrefs } from './prefs.js';
 import { backupRename } from './backup.js';
 
@@ -161,7 +161,7 @@ export async function reloadIfOpen(name, { fromEvent = false } = {}) {
     const data = await WI.loadWorldInfo(name);
     if (!data) return false;
     data.entries ??= {};
-    if (fromEvent && JSON.stringify(data) === JSON.stringify(cur.data)) return false;
+    if (fromEvent && sameValue(data, cur.data)) return false;
     cur.data = structuredClone(data);
     return true;
 }
@@ -308,17 +308,29 @@ export async function renameBook(oldName, newName) {
 
     // Re-point every card and link BEFORE deleting oldName, so a partial failure keeps oldName intact
     const cc = currentChar();
+    const updatedCards = [];
     const failedCards = [];
     for (const { ch, chid } of cards) {
         try {
-            if (cc && String(cc.chid) === String(chid)) { await WI.charUpdatePrimaryWorld(newName); continue; }
+            if (cc && String(cc.chid) === String(chid)) { await WI.charUpdatePrimaryWorld(newName); updatedCards.push({ ch, chid, isCurrent: true }); continue; }
             await mergeCard(ch, { data: { extensions: { world: newName } } });
+            updatedCards.push({ ch, chid, isCurrent: false });
         } catch (e) {
             failedCards.push(`${ch.name}: ${e?.message ?? e}`);
         }
     }
     if (failedCards.length) {
-        throw new Error(`ย้ายลิงก์การ์ดไม่ครบ ยังไม่ลบ “${oldName}”: ${failedCards.join(', ')}`);
+        const stuck = [];
+        for (const { ch, isCurrent } of updatedCards) {
+            try {
+                if (isCurrent) await WI.charUpdatePrimaryWorld(oldName);
+                else await mergeCard(ch, { data: { extensions: { world: oldName } } });
+            } catch {
+                stuck.push(ch.name);
+            }
+        }
+        const stuckMsg = stuck.length ? ` (การ์ดที่ย้อนกลับไม่สำเร็จและยังชี้ไปที่ “${newName}”: ${stuck.join(', ')})` : '';
+        throw new Error(`ย้ายลิงก์การ์ดไม่ครบ ยังไม่ลบ “${oldName}”: ${failedCards.join(', ')}${stuckMsg}`);
     }
 
     for (const e of WI.world_info?.charLore ?? []) e.extraBooks = (e.extraBooks ?? []).map(b => (b === oldName ? newName : b));

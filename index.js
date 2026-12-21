@@ -34,7 +34,7 @@ import { installThemePalette } from './theme-palette.js';
 import { installNightAccent } from './night-palette.js';
 
 const LOG = '[LoreMaster]';
-const VERSION = '0.13.2'; // keep in sync with manifest.json
+const VERSION = '0.13.3'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 /** Every file of the extension, so a hard refresh can replace all of them in the browser cache. */
 const FILES = ['index.js', 'lib.js', 'store.js', 'ui.js', 'prefs.js', 'ai.js', 'backup.js', 'cache.js', 'editor.js', 'doctor.js', 'organize.js', 'update.js', 'settingsview.js', 'look.js', 'diagnostics.js', 'theme-palette.js', 'night-palette.js', 'style.css', 'manifest.json'];

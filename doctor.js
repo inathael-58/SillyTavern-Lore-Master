@@ -48,18 +48,18 @@ const S = {
     texpand: new Set(),
     tkeep: false,           // keep the original-language keys next to the English ones
     notice: null,           // { kind: 'other' | 'stale', book } when this page is not about the book open in "เล่ม"
+    condenseOriginals: new Map(), // origUid -> { comment, content }, written to IDB only on Save
 };
 let nextSourceId = 1;
 
 function scanOpts() {
     const c = St.ctx();
-    let bookBelongsToChar = true;
-    const single = S.sources.length === 1 && S.sources[0].book ? S.sources[0].book : null;
-    if (single) {
-        const cb = St.charBooks();
-        const isGlobal = St.globalBooks().includes(single);
-        bookBelongsToChar = !isGlobal && (cb.primary === single || cb.extra.includes(single));
-    }
+    const cb = St.charBooks();
+    const globals = new Set(St.globalBooks());
+    const ownedSet = new Set([cb.primary, ...cb.extra].filter(Boolean));
+    // Only consider the inspected sources owned by the active character when every source is a non-global ST book linked to them
+    const bookBelongsToChar = S.sources.length > 0
+        && S.sources.every(s => s.book && !globals.has(s.book) && ownedSet.has(s.book));
     return {
         names: { char: c.name2 ?? '', user: c.name1 ?? '' },
         bookBelongsToChar,
@@ -73,6 +73,7 @@ function rebuild() {
     S.base = mergeBooks(S.sources.map(s => ({ name: s.name, entries: s.entries })));
     S.work = structuredClone(S.base);
     S.history = []; S.applied = []; S.saved = null; S.notice = null;
+    S.condenseOriginals.clear();
     S.expanded.clear();
     // new books: whatever the AI tools found (or are still working on) was about the old ones
     resetAi();
@@ -843,7 +844,10 @@ function applyCondense() {
     for (const e of S.work) {
         const r = S.condensed.get(e.uid);
         if (r?.on) {
-            if (book) backupPut(`entry:${book}#${e.uid}`, { comment: e.comment, content: e.content }).catch(() => {});
+            if (book) {
+                const origUid = e._origUid ?? e.uid;
+                if (!S.condenseOriginals.has(origUid)) S.condenseOriginals.set(origUid, { comment: e.comment, content: e.content });
+            }
             e.content = r.text;
             n++;
         }
@@ -950,14 +954,16 @@ function viewSave() {
         ${oldPrimaryLost ? `<div class="lm_warn">${icon('fa-circle-info')} เล่มหลักเดิม “${esc(books.primary)}” จะย้ายไปเป็นเล่มเสริมของการ์ด ไม่หายไปไหน</div>` : ''}
         ${S.linkChar && linkedSources.length ? `<label class="lm_checkrow"><input type="checkbox" data-act="d-unlink" ${S.unlinkOld ? 'checked' : ''}><span>ถอดเล่มที่รวมแล้วออกจากการ์ด: ${linkedSources.map(esc).join(', ')}<br><small>ไม่งั้นเนื้อหาเดียวกันจะติดซ้ำ 2 ที่ (ตัวไฟล์เล่มไม่ถูกลบ)</small></span></label>` : ''}` : ''}
       <label class="lm_checkrow"><input type="checkbox" data-act="d-capon" ${S.capOn ? 'checked' : ''}><span>จำกัดไม่เกิน <input type="number" min="1" max="99" class="lm_input lm_num" value="${S.capN}" data-act="d-capn"> เอนทรีต่อเทิร์นจากเล่มนี้<br><small>กันระเบิด ถ้าติดเกินจะตัดตัวที่สำคัญน้อยสุด (order ต่ำ / ติดจากลูกโซ่) ทิ้งก่อน ทำงานเฉพาะเครื่องที่ลง Lore Master</small></span></label>
-      ${(() => {
-          if (!S.capOn) return '';
-          const ccCap = capVsConstants(S.work, S.capN);
-          return ccCap.starvesKeywords ? `<div class="lm_warn">${icon('fa-triangle-exclamation')} เล่มนี้มีเอนทรีติดตลอด (constant) ${ccCap.constants} ตัว แต่ตั้งจำกัดไว้ ${ccCap.cap} ตัว เอนทรีคีย์เวิร์ดทั้งหมด (${ccCap.keywords} ตัว) จะถูกตัดทิ้งทุกเทิร์น ควรตั้งมากกว่า ${ccCap.constants} หรือปิดการจำกัด</div>` : '';
-      })()}
+      <div data-zone="capwarn">${capWarnHtml()}</div>
     </div>
     <button class="lm_btn lm_primary lm_big" data-act="d-save" ${S.busy ? 'disabled' : ''}>${icon('fa-floppy-disk')} ${S.busy ? 'กำลังบันทึก…' : 'บันทึก'}</button>
     <div class="lm_row lm_centerrow"><button class="lm_btn" data-act="d-download">${icon('fa-download')} ดาวน์โหลด .json แทน</button></div>`;
+}
+
+function capWarnHtml() {
+    if (!S.capOn) return '';
+    const ccCap = capVsConstants(S.work, S.capN, { excludeGlossary: !!settings().glossarySmart });
+    return ccCap.starvesKeywords ? `<div class="lm_warn">${icon('fa-triangle-exclamation')} เล่มนี้มีเอนทรีติดตลอด (constant) ${ccCap.constants} สล็อตต่อเทิร์น แต่ตั้งจำกัดไว้ ${ccCap.cap} ตัว เอนทรีคีย์เวิร์ดทั้งหมด (${ccCap.keywords} ตัว) จะถูกตัดทิ้งทุกเทิร์น ควรตั้งมากกว่า ${ccCap.constants} หรือปิดการจำกัด</div>` : '';
 }
 
 const worldData = () => {
@@ -987,6 +993,12 @@ async function doSave() {
         let backup = false;
         if (St.bookNames().includes(name)) {
             try { await backupPut(name, await W.loadWorldInfo(name)); backup = true; } catch (e) { console.warn(LOG, 'backup failed', e); }
+        }
+        if (S.saveMode === 'overwrite' && single && S.condenseOriginals.size) {
+            for (const [origUid, orig] of S.condenseOriginals) {
+                await backupPut(`entry:${name}#${origUid}`, orig).catch(() => {});
+            }
+            S.condenseOriginals.clear();
         }
         const savedData = worldData();
         await W.saveWorldInfo(name, savedData, true);
@@ -1134,7 +1146,11 @@ act('input', {
         list?.replaceWith(tmp.querySelector('.lm_pick_list'));
     },
     'd-name': el => { S.saveName = el.value; },
-    'd-capn': el => { S.capN = Math.max(1, Math.min(99, Number(el.value) || 1)); },
+    'd-capn': el => {
+        S.capN = Math.max(1, Math.min(99, Number(el.value) || 1));
+        const z = shell.root?.querySelector('[data-zone="capwarn"]');
+        if (z) z.innerHTML = capWarnHtml();
+    },
 });
 
 act('input', {
@@ -1165,8 +1181,16 @@ act('change', {
     'd-prefix': el => { S.prefixSource = el.checked; },
     'd-link': el => { S.linkChar = el.checked; shell.render(); },
     'd-unlink': el => { S.unlinkOld = el.checked; },
-    'd-capon': el => { S.capOn = el.checked; shell.render(); },
-    'd-capn': el => { S.capN = Math.max(1, Math.min(99, Number(el.value) || 1)); shell.render(); },
+    'd-capon': el => {
+        S.capOn = el.checked;
+        const z = shell.root?.querySelector('[data-zone="capwarn"]');
+        if (z) z.innerHTML = capWarnHtml();
+    },
+    'd-capn': el => {
+        S.capN = Math.max(1, Math.min(99, Number(el.value) || 1));
+        const z = shell.root?.querySelector('[data-zone="capwarn"]');
+        if (z) z.innerHTML = capWarnHtml();
+    },
 });
 
 /** Remember whether the guide was opened or closed, across re-renders. */

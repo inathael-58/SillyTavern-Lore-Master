@@ -331,6 +331,7 @@ export function mergeBooks(books) {
             const copy = structuredClone(e);
             copy._src = b.name;
             copy._origUid = e.uid;
+            copy._origDisplayIndex = e.displayIndex;
             copy.uid = out.length;
             copy.displayIndex = out.length;
             out.push(copy);
@@ -345,6 +346,7 @@ export function toWorld(entries, { prefixSource = false, template = ENTRY_DEFAUL
     const prevEntries = world.entries && typeof world.entries === 'object' ? world.entries : {};
     world.entries = {};
 
+    const isNonNegInt = v => typeof v === 'number' && Number.isInteger(v) && v >= 0;
     const used = new Set();
     let nextUid = 0;
     if (preserveUids) {
@@ -353,7 +355,8 @@ export function toWorld(entries, { prefixSource = false, template = ENTRY_DEFAUL
             if (Number.isInteger(n) && n >= nextUid) nextUid = n + 1;
         }
         for (const e of entries) {
-            if (typeof e.uid === 'number' && Number.isInteger(e.uid) && e.uid >= nextUid) nextUid = e.uid + 1;
+            if (isNonNegInt(e._origUid) && e._origUid >= nextUid) nextUid = e._origUid + 1;
+            if (isNonNegInt(e.uid) && e.uid >= nextUid) nextUid = e.uid + 1;
         }
     }
 
@@ -361,11 +364,16 @@ export function toWorld(entries, { prefixSource = false, template = ENTRY_DEFAUL
         const clean = { ...structuredClone(template) };
         for (const [k, v] of Object.entries(e)) if (!k.startsWith('_')) clean[k] = structuredClone(v);
         if (preserveUids) {
-            let uid = (typeof e.uid === 'number' && Number.isInteger(e.uid) && e.uid >= 0 && !used.has(e.uid)) ? e.uid : nextUid++;
+            let uid;
+            if (isNonNegInt(e._origUid) && !used.has(e._origUid)) uid = e._origUid;
+            else if (isNonNegInt(e.uid) && !used.has(e.uid)) uid = e.uid;
+            else uid = nextUid++;
             while (used.has(uid)) uid = nextUid++;
             used.add(uid);
             clean.uid = uid;
-            clean.displayIndex = (typeof e.displayIndex === 'number' && Number.isInteger(e.displayIndex) && e.displayIndex >= 0) ? e.displayIndex : i;
+            clean.displayIndex = isNonNegInt(e._origDisplayIndex)
+                ? e._origDisplayIndex
+                : isNonNegInt(e.displayIndex) ? e.displayIndex : i;
         } else {
             clean.uid = i;
             clean.displayIndex = i;
@@ -637,11 +645,19 @@ export function diagnose(entries, ctx = {}) {
                 dupPairs.push([keep, drop]);
                 const hasSec = (keep.keysecondary?.length ?? 0) > 0 || (drop.keysecondary?.length ?? 0) > 0;
                 const conflictLogic = hasSec && (keep.selectiveLogic ?? 0) !== (drop.selectiveLogic ?? 0);
-                const conflictSetting = (keep.position ?? 0) !== (drop.position ?? 0) || !!keep.constant !== !!drop.constant;
+                const conflictSetting = (keep.position ?? 0) !== (drop.position ?? 0)
+                    || !!keep.constant !== !!drop.constant
+                    || !!keep.disable !== !!drop.disable
+                    || String(keep.group ?? '').trim() !== String(drop.group ?? '').trim()
+                    || (keep.sticky ?? 0) !== (drop.sticky ?? 0)
+                    || (keep.cooldown ?? 0) !== (drop.cooldown ?? 0)
+                    || (keep.delay ?? 0) !== (drop.delay ?? 0)
+                    || (keep.probability ?? ENTRY_DEFAULTS.probability) !== (drop.probability ?? ENTRY_DEFAULTS.probability)
+                    || !!(keep.useProbability ?? ENTRY_DEFAULTS.useProbability) !== !!(drop.useProbability ?? ENTRY_DEFAULTS.useProbability);
                 const warns = [];
                 if (suffixMatch) warns.push('ชื่อคล้ายกันเท่านั้น');
                 if (conflictLogic) warns.push('เงื่อนไขคีย์รองต่างกัน');
-                if (conflictSetting) warns.push('ตำแหน่ง/ติดตลอดต่างกัน');
+                if (conflictSetting) warns.push('ตั้งค่าต่างกัน');
                 const where = keep._src && drop._src && keep._src !== drop._src ? ` (${drop._src} → ${keep._src})` : '';
                 const warnText = warns.length ? ` — ${warns.join(', ')} (ตรวจก่อนรวม)` : '';
                 changes.push(change({
@@ -654,7 +670,7 @@ export function diagnose(entries, ctx = {}) {
         if (changes.length) issues.push({
             id: 'dupes', kind: 'safe', short: 'รวมเอนทรีที่ซ้ำกัน', severity: 'mid',
             fix: 'รวมเนื้อหาของทั้งสองไว้ในเอนทรีที่ยาวกว่า และรวมคีย์ของทั้งสอง ตัวที่สั้นกว่าถูกลบ',
-            tradeoff: 'เอนทรีที่รวมแล้วยาวขึ้น แต่ไม่ติดซ้ำ 2 ที่ คู่ที่ชื่อแค่คล้ายกันหรือตั้งค่าต่างกัน (selectiveLogic / ตำแหน่ง / constant) จะไม่ติ๊กให้อัตโนมัติ', title: `เรื่องเดียวกันเขียนไว้ 2 ที่ ${changes.length} คู่`,
+            tradeoff: 'เอนทรีที่รวมแล้วยาวขึ้น แต่ไม่ติดซ้ำ 2 ที่ คู่ที่ชื่อแค่คล้ายกันหรือตั้งค่าต่างกัน (เช่น selectiveLogic, ตำแหน่ง, order, กลุ่ม, probability) จะไม่ติ๊กให้อัตโนมัติ', title: `เรื่องเดียวกันเขียนไว้ 2 ที่ ${changes.length} คู่`,
             why: 'คีย์ของทั้งสองตัวทับกัน พอพูดถึงเรื่องนี้จะติดทั้งคู่ กินโทเคน 2 เท่า และถ้าเนื้อหาไม่ตรงกัน โมเดลจะสับสน รวมเป็นเอนทรีเดียว: เอาเนื้อหามาต่อกันและรวมคีย์',
             changes,
         });
@@ -813,10 +829,26 @@ export function diagnose(entries, ctx = {}) {
             const ranked = [...links.keys()].sort((a, b) => links.get(b).length - links.get(a).length).slice(0, 40)
                 .map(e => ({ e, n: reach(e) })).sort((a, b) => b.n - a.n);
             const top = ranked[0];
+            // Trace multi-hop upstream ancestors of any delayUntilRecursion entry so none are auto-ticked
+            const rev = new Map();
+            for (const [src, targets] of links) {
+                for (const t of targets) {
+                    if (!rev.has(t)) rev.set(t, []);
+                    rev.get(t).push(src);
+                }
+            }
+            const delayAncestors = new Set();
+            const q = live.filter(e => e.delayUntilRecursion);
+            while (q.length) {
+                const cur = q.shift();
+                for (const parent of rev.get(cur) ?? []) {
+                    if (!delayAncestors.has(parent)) { delayAncestors.add(parent); q.push(parent); }
+                }
+            }
             const delaySources = [];
             const safeSources = [];
-            for (const [src, targets] of links) {
-                if (targets.some(t => t.delayUntilRecursion)) delaySources.push(src);
+            for (const src of links.keys()) {
+                if (delayAncestors.has(src)) delaySources.push(src);
                 else safeSources.push(src);
             }
             const changes = [];
@@ -933,6 +965,34 @@ export function diagnose(entries, ctx = {}) {
 
 // ---------------------------------------------------------------- applying fixes
 
+export const REMOVED_KEYS_KEY = 'lore_master_removed_keys';
+
+/** Record intentionally removed primary keys on an entry so file updates do not resurrect them. */
+export function noteRemovedKeys(entry, keys) {
+    if (!entry) return;
+    const add = (keys ?? []).map(k => String(k ?? '').trim()).filter(Boolean);
+    if (!add.length) return;
+    entry.extensions = { ...(entry.extensions ?? {}) };
+    const prev = Array.isArray(entry.extensions[REMOVED_KEYS_KEY]) ? [...entry.extensions[REMOVED_KEYS_KEY]] : [];
+    const seen = new Set(prev.map(k => String(k).trim().toLowerCase()));
+    for (const k of add) {
+        const lk = k.toLowerCase();
+        if (!seen.has(lk)) { seen.add(lk); prev.push(k); }
+    }
+    entry.extensions[REMOVED_KEYS_KEY] = prev;
+}
+
+/** Clear keys from an entry's removed-keys list when the user re-adds them manually. */
+export function clearRemovedKeys(entry, keys) {
+    const list = entry?.extensions?.[REMOVED_KEYS_KEY];
+    if (!Array.isArray(list) || !list.length) return;
+    const drop = new Set((keys ?? []).map(k => String(k ?? '').trim().toLowerCase()).filter(Boolean));
+    if (!drop.size) return;
+    const left = list.filter(k => !drop.has(String(k).trim().toLowerCase()));
+    if (left.length) entry.extensions[REMOVED_KEYS_KEY] = left;
+    else delete entry.extensions[REMOVED_KEYS_KEY];
+}
+
 /** Carry out `changes` on a copy of `entries`. Changes that point at removed entries are skipped. */
 export function applyChanges(entries, changes) {
     const out = structuredClone(entries);
@@ -955,6 +1015,7 @@ export function applyChanges(entries, changes) {
             const left = (e.key ?? []).filter(k => k !== c.key);
             // several fixes together may remove every key of an entry: keep the last one so it can still fire
             if (!left.length && (e.key ?? []).length && !e.constant) { (out.keptKeys ??= []).push({ uid: e.uid, key: c.key, name: titleParts(e.comment)[0] || `#${e.uid}` }); continue; }
+            if (left.length < (e.key ?? []).length) noteRemovedKeys(e, [c.key]);
             e.key = left;
         }
         else if (c.op === 'stripDecorators') e.content = e.content.split('\n').filter(l => !/^\s*@@/.test(l)).join('\n').trim();
@@ -1036,22 +1097,26 @@ export function overCap(activated, caps) {
 }
 
 /**
- * Check whether a per-turn cap is at or below the number of active constant entries.
- * When constants >= cap, every keyword-triggered entry from the book will be dropped.
+ * Check whether a per-turn cap is at or below the number of active constant slots.
+ * Inclusion groups count once (via turnSlots), matching what SillyTavern activates per turn.
+ * When constants >= cap, every keyword-triggered entry from the book will be dropped by overCap().
  * @param {any[] | Record<string, any>} entries
  * @param {number} cap
+ * @param {{ excludeGlossary?: boolean }} [opts]
  * @returns {{ cap: number, constants: number, keywords: number, starvesKeywords: boolean }}
  */
-export function capVsConstants(entries, cap) {
+export function capVsConstants(entries, cap, { excludeGlossary = false } = {}) {
     const list = Array.isArray(entries) ? entries : Object.values(entries ?? {});
     const limit = Number(cap) || 0;
-    let constants = 0;
+    const constList = [];
     let keywords = 0;
     for (const e of list) {
         if (!e || e.disable) continue;
-        if (e.constant) constants++;
+        if (excludeGlossary && isGlossary(e)) continue;
+        if (e.constant) constList.push(e);
         else keywords++;
     }
+    const constants = turnSlots(constList).count;
     return { cap: limit, constants, keywords, starvesKeywords: limit > 0 && constants >= limit };
 }
 
@@ -1624,7 +1689,7 @@ export function parseTranslation(text, entry) {
  * the old language always go: with "must have all of them" logic, mixing two languages would
  * stop the entry from ever firing.
  */
-export function applyTranslation(entry, tr, { keepKeys = false } = {}) {
+export function applyTranslation(entry, tr, { keepKeys = false, ctx = {} } = {}) {
     const stay = k => parseRegexKey(String(k).trim()) || !hasForeignScript(String(k));
     const oldKeys = (entry.key ?? []).filter(k => keepKeys || stay(k));
     const oldSec = (entry.keysecondary ?? []).filter(stay);
@@ -1632,8 +1697,8 @@ export function applyTranslation(entry, tr, { keepKeys = false } = {}) {
     const origPrefix = /^(\s*(?:\[[^\]]+\]|【[^】]+】|〔[^〕]+〕)\s*)/.exec(String(entry.comment ?? ''))?.[1];
     const hasPrefix = /^\s*(?:\[[^\]]+\]|【[^】]+】|〔[^〕]+〕)/.test(String(tr.comment ?? ''));
     const comment = origPrefix && !hasPrefix ? `${origPrefix.trim()} ${String(tr.comment ?? '').trim()}`.trim() : tr.comment;
-    // Filter out AI-generated junk keys (macros, pure numbers, 1-2 char words) when better keys exist
-    const vetted = (tr.key ?? []).filter(k => !keyWarnings(k).length);
+    // Filter out AI-generated problematic keys (bad/warn like macros, pure numbers, <=2 chars) while keeping valid lowercase nouns (info)
+    const vetted = (tr.key ?? []).filter(k => !keyWarnings(k, ctx).some(w => w.level !== 'info'));
     const trKeys = vetted.length || oldKeys.length ? vetted : (tr.key ?? []);
     return {
         ...entry,
@@ -1672,8 +1737,20 @@ function canonicalize(v) {
     for (const k of Object.keys(v).sort()) out[k] = canonicalize(v[k]);
     return out;
 }
-const sameValue = (a, b) => JSON.stringify(canonicalize(a)) === JSON.stringify(canonicalize(b));
+export const sameValue = (a, b) => JSON.stringify(canonicalize(a)) === JSON.stringify(canonicalize(b));
 const fullTitle = e => String(e.comment ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+/** Explicit bracketed category prefix (lowercased), or '' if none / pure numeric index. */
+function explicitBracketCat(e) {
+    const t = String(e.comment ?? '').trim();
+    const sp = /^[[【〔(（]/.test(t) ? splitCategory(t) : null;
+    if (!sp || /^\d+$/.test(sp.cat.trim())) return '';
+    return sp.cat.trim().toLowerCase();
+}
+const compatibleBare = (old, next) => {
+    const c1 = explicitBracketCat(old);
+    const c2 = explicitBracketCat(next);
+    return !c1 || !c2 || c1 === c2;
+};
 /** The title without a bracketed prefix: "[Old Book] Cody" → "cody" (merged books carry one). */
 function bareTitleKey(e) {
     const t = String(e.comment ?? '').trim();
@@ -1730,24 +1807,20 @@ export function matchEntries(oldList, newList) {
         for (const [k, nList] of newPool) {
             const oList = oldPool.get(k);
             if (!oList?.length) continue;
+            const okPair = (o, n) => by !== 'bare' || compatibleBare(o, n);
             if (oList.length === 1 && nList.length === 1) {
                 const old = oList[0], next = nList[0];
-                // For bare prefix stripping, avoid colliding two different explicit bracketed categories like [NPC] vs [Location]
-                if (by === 'bare') {
-                    const spO = splitCategory(String(old.comment ?? '').trim());
-                    const spN = splitCategory(String(next.comment ?? '').trim());
-                    if (spO && spN && spO.cat.toLowerCase() !== spN.cat.toLowerCase()) continue;
-                }
+                if (!okPair(old, next)) continue;
                 takenOld.add(old); takenNew.add(next);
                 pairs.push({ old, next, by });
                 continue;
             }
-            // Ambiguous duplicate titles: first pair exact content matches, then pair remaining by best key/content similarity
+            // Ambiguous duplicate titles: first pair exact content matches, then pair remaining by best key similarity
             const remOld = [...oList];
             const remNew = [];
             for (const next of nList) {
                 const ck = contentKey(next);
-                const idx = ck ? remOld.findIndex(o => contentKey(o) === ck) : -1;
+                const idx = ck ? remOld.findIndex(o => okPair(o, next) && contentKey(o) === ck) : -1;
                 if (idx >= 0) {
                     const old = remOld.splice(idx, 1)[0];
                     takenOld.add(old); takenNew.add(next);
@@ -1755,12 +1828,13 @@ export function matchEntries(oldList, newList) {
                 } else remNew.push(next);
             }
             for (const next of remNew) {
-                if (!remOld.length) break;
-                let bestIdx = 0, bestScore = -1;
+                let bestIdx = -1, bestScore = -1;
                 for (let i = 0; i < remOld.length; i++) {
+                    if (!okPair(remOld[i], next)) continue;
                     const sc = jaccard(keySets.get(remOld[i]), keySets.get(next));
                     if (sc > bestScore) { bestScore = sc; bestIdx = i; }
                 }
+                if (bestIdx < 0) continue;
                 const old = remOld.splice(bestIdx, 1)[0];
                 takenOld.add(old); takenNew.add(next);
                 pairs.push({ old, next, by, ambiguous: true });
@@ -1798,7 +1872,7 @@ export function matchEntries(oldList, newList) {
 export function updatedEntry(old, next, { keepKeys = true, keepSecondaryKeys = keepKeys, keepSettings = true, keepThaiOrder = true } = {}) {
     const out = structuredClone(old);
     out.content = String(next.content ?? '');
-    const removedSet = lowerSet(old.extensions?.lore_master_removed_keys);
+    const removedSet = lowerSet(old.extensions?.[REMOVED_KEYS_KEY]);
     const fileKeys = [...(next.key ?? [])];
     if (keepKeys) {
         const filteredFile = removedSet.size ? fileKeys.filter(k => !removedSet.has(String(k).trim().toLowerCase())) : fileKeys;
@@ -1819,7 +1893,11 @@ export function updatedEntry(old, next, { keepKeys = true, keepSecondaryKeys = k
 
     if (!keepSettings) {
         for (const k of SETTING_FIELDS) if (k in next) out[k] = structuredClone(next[k]);
-        const keep = Object.fromEntries([CATEGORY_KEY].filter(k => old.extensions?.[k] !== undefined).map(k => [k, old.extensions[k]]));
+        const keep = Object.fromEntries(
+            [CATEGORY_KEY, REMOVED_KEYS_KEY]
+                .filter(k => old.extensions?.[k] !== undefined)
+                .map(k => [k, structuredClone(old.extensions[k])]),
+        );
         out.extensions = { ...(old.extensions ?? {}), ...structuredClone(next.extensions ?? {}), ...keep };
     }
     out.selective = out.keysecondary.length > 0 || (keepSettings ? !!old.selective : !!next.selective);
