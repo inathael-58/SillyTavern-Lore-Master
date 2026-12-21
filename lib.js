@@ -113,6 +113,7 @@ function shared(items, min) {
 
 /** Where the AI organiser (or the person) stores an entry's category, so titles can stay clean. */
 export const CATEGORY_KEY = 'lore_master_category';
+export const ORIG_TITLE_KEY = 'lore_master_orig_title';
 export function entryCategory(e) {
     const c = e?.extensions?.[CATEGORY_KEY];
     return typeof c === 'string' && c.trim() ? c.trim() : '';
@@ -525,33 +526,68 @@ export function keyMatches(text, key, { caseSensitive = false, wholeWords = fals
  * The result is a superset (case-insensitive substring); confirm with firingKey().
  */
 export function keyScanner(entries, names = {}) {
-    const byKey = new Map();   // lower-case key -> entries
-    const regexEntries = [];   // entries with /regex/ keys are always candidates
+    // Aho-Corasick trie: O(text.length + matches) scan replacing O(K^2) lookahead regex
+    const nodes = [{ next: new Map(), fail: 0, out: null }];
+    const regexEntries = []; // entries with /regex/ keys are always candidates
+    let hasPlain = false;
+
     for (const e of entries) {
         for (const raw of e.key ?? []) {
             const k = subMacros(raw, names).trim();
             if (!k) continue;
             if (parseRegexKey(k)) { regexEntries.push(e); continue; }
             const lk = k.toLowerCase();
-            if (!byKey.has(lk)) byKey.set(lk, []);
-            byKey.get(lk).push(e);
+            hasPlain = true;
+            let cur = 0;
+            for (let i = 0; i < lk.length; i++) {
+                const ch = lk[i];
+                let nxt = nodes[cur].next.get(ch);
+                if (nxt === undefined) {
+                    nxt = nodes.length;
+                    nodes[cur].next.set(ch, nxt);
+                    nodes.push({ next: new Map(), fail: 0, out: null });
+                }
+                cur = nxt;
+            }
+            if (!nodes[cur].out) nodes[cur].out = [e];
+            else if (!nodes[cur].out.includes(e)) nodes[cur].out.push(e);
         }
     }
-    const keys = [...byKey.keys()].sort((a, b) => b.length - a.length);
-    // the lookahead finds the longest key starting at each position; shorter keys hidden
-    // inside it ("ken" in "ken kaneki") are added from this table
-    const inside = new Map(keys.map(a => [a, keys.filter(b => b !== a && a.includes(b))]));
-    const re = keys.length ? new RegExp(`(?=(${keys.map(escapeRegex).join('|')}))`, 'g') : null;
+
+    if (hasPlain) {
+        // BFS to build failure links and propagate output (dict) lists
+        const queue = [];
+        for (const child of nodes[0].next.values()) {
+            nodes[child].fail = 0;
+            queue.push(child);
+        }
+        for (let qi = 0; qi < queue.length; qi++) {
+            const u = queue[qi];
+            for (const [ch, v] of nodes[u].next) {
+                queue.push(v);
+                let f = nodes[u].fail;
+                while (f !== 0 && !nodes[f].next.has(ch)) f = nodes[f].fail;
+                const fv = nodes[f].next.get(ch) ?? 0;
+                nodes[v].fail = fv;
+                if (nodes[fv].out) {
+                    if (!nodes[v].out) nodes[v].out = [...nodes[fv].out];
+                    else for (const e of nodes[fv].out) if (!nodes[v].out.includes(e)) nodes[v].out.push(e);
+                }
+            }
+        }
+    }
+
     return text => {
         const out = new Set(regexEntries);
-        if (!re) return out;
-        const seen = new Set();
-        for (const m of lowered(String(text ?? '')).matchAll(re)) {
-            const k = m[1];
-            if (seen.has(k)) continue;
-            seen.add(k);
-            for (const e of byKey.get(k)) out.add(e);
-            for (const sub of inside.get(k)) if (!seen.has(sub)) { seen.add(sub); for (const e of byKey.get(sub)) out.add(e); }
+        if (!hasPlain) return out;
+        const s = lowered(String(text ?? ''));
+        let cur = 0;
+        for (let i = 0; i < s.length; i++) {
+            const ch = s[i];
+            while (cur !== 0 && !nodes[cur].next.has(ch)) cur = nodes[cur].fail;
+            cur = nodes[cur].next.get(ch) ?? 0;
+            const hits = nodes[cur].out;
+            if (hits) for (let j = 0; j < hits.length; j++) out.add(hits[j]);
         }
         return out;
     };
@@ -631,14 +667,14 @@ export function simulate(entries, text, { recursive = true, maxSteps = 0, caseSe
 
 // ---------------------------------------------------------------- diagnosis
 
-/** Common English words that make poor keys on their own (they show up in ordinary prose). */
-export const COMMON_WORDS = new Set(`
+/** Clear everyday prose, function words, and generic nouns that misfire as standalone keys. */
+export const GENERIC_WORDS = new Set(`
 a an the i me my you your he him his she her it its we us our they them their this that these those
 is are was were be been am do does did have has had will would can could should may might must
 and or but if so not no yes up down in on at to of for from with by as into out over under off
 mom mum dad mother father sister brother son daughter aunt uncle grandma grandpa baby kid kids boy girl man woman
 men women guy lady sir madam mister miss mr mrs ms dr doc friend friends partner rival enemy boss
-park bell switch brake ticket conductor grant rook arena center centre coach wing station library campus
+ticket arena center centre coach wing station library campus
 hotel travel court market deli clinic mechanic doctor nurse teacher professor captain officer detective
 police cop guard king queen prince princess lord master home house room school class office bar club
 cafe shop store garden church temple tower bridge river lake sea ocean forest city town village street
@@ -648,15 +684,104 @@ demon angel god spirit ghost witch wizard mage knight soldier army war battle fi
 fire water ice earth wind light dark shadow night day morning evening sun moon star sky rain snow storm
 blood heart soul mind body eye hand head love hate fear hope dream memory secret story book letter map
 key door window bed table chair sword shield bow gun knife blade ring crown gold silver iron stone
-glass wood paper food drink wine beer coffee tea bread meat apple rose lily ruby pearl crystal diamond
-jade amber violet iris hazel ivy holly autumn summer winter spring dawn faith grace joy honey candy
-fox wolf bear cat dog bird rabbit snake dragon tiger lion hawk raven crow owl eagle deer horse mouse rat
-spider bee bug moth will mark rob bill pat ray art max hunter cook young long white black brown green
-gray grey red blue cross chase price ward moss rivers stone grant park
-shooter center guard forward point season practice training film fouls hotel travel statistics
-conditioning sprints eligibility seeding endorsement pregame waterfront clinic station deli library
-campus coach mechanic superintendent forklift blackmailer walk-on
+glass wood paper food drink wine beer coffee tea bread meat apple
+cat dog bird rabbit snake dragon tiger lion hawk deer horse mouse rat spider bee bug moth
+shooter forward point season practice training film fouls statistics
 `.trim().split(/\s+/));
+
+/** Words that double as common nouns and character given names, surnames, or aliases. */
+export const AMBIGUOUS_NAME_WORDS = new Set(`
+mark rob bill pat ray art max hunter cook young long white black brown green
+gray grey red blue cross chase price ward moss rivers grant park
+rose lily ruby pearl crystal diamond jade amber violet iris hazel ivy holly
+autumn summer winter spring dawn faith grace joy honey candy
+fox wolf bear raven crow owl eagle rook bell switch brake conductor
+`.trim().split(/\s+/));
+
+/** Backwards-compatible union of GENERIC_WORDS and AMBIGUOUS_NAME_WORDS. */
+export const COMMON_WORDS = new Set([...GENERIC_WORDS, ...AMBIGUOUS_NAME_WORDS]);
+
+/** Detect logically dead or contradictory entry/group configurations. */
+export function findDeadLogicIssues(liveEntries, { maxRecursionSteps = 0 } = {}) {
+    const out = [];
+    const scriptOfKey = k => {
+        const s = String(k ?? '');
+        if (/[ᄀ-ᇿ㄰-㆏가-힯]/.test(s)) return 'ko';
+        if (/[぀-ヿㇰ-ㇿ]/.test(s)) return 'ja';
+        if (/[㐀-䶿一-鿿]/.test(s)) return 'zh';
+        if (THAI.test(s)) return 'th';
+        if (/[Ѐ-ӿ]/.test(s)) return 'ru';
+        if (/[؀-ۿ]/.test(s)) return 'ar';
+        if (/[Ͱ-Ͽ]/.test(s)) return 'el';
+        if (/[A-Za-z]/.test(s)) return 'latin';
+        return '';
+    };
+
+    const byGroup = new Map();
+    for (const e of liveEntries) {
+        const label = nameOf(e);
+        const delayRec = Number(e.delayUntilRecursion) || 0;
+        if (delayRec > 0 && e.excludeRecursion) {
+            out.push({ code: 'delay_exclude_recursion', severity: 'high', uid: e.uid, label: `${label}: ตั้ง delayUntilRecursion=${delayRec} ร่วมกับ excludeRecursion (ไม่มีวันติด)` });
+        }
+        if (maxRecursionSteps > 0 && delayRec > maxRecursionSteps) {
+            out.push({ code: 'delay_exceeds_max_steps', severity: 'high', uid: e.uid, label: `${label}: ตั้ง delayUntilRecursion=${delayRec} สูงกว่า maxRecursionSteps=${maxRecursionSteps} (ไม่มีวันติด)` });
+        }
+        if (e.useProbability !== false && Number(e.probability ?? ENTRY_DEFAULTS.probability) === 0) {
+            out.push({ code: 'zero_probability', severity: 'high', uid: e.uid, label: `${label}: probability = 0% (เปิดอยู่แต่จะไม่เคยติด)` });
+        }
+        if (Number(e.position) === POSITION.outlet && !String(e.outletName ?? '').trim()) {
+            out.push({ code: 'empty_outlet', severity: 'high', uid: e.uid, label: `${label}: ตำแหน่งเป็น Outlet แต่ไม่ได้ใส่ชื่อ outletName` });
+        }
+        const sec = (e.keysecondary ?? []).map(k => String(k ?? '').trim()).filter(Boolean);
+        if (e.selective && sec.length) {
+            const logic = Number(e.selectiveLogic ?? 0);
+            const primLower = new Set((e.key ?? []).map(k => String(k ?? '').trim().toLowerCase()).filter(Boolean));
+            if (logic === LOGIC.NOT_ANY || logic === LOGIC.NOT_ALL) {
+                const overlap = sec.filter(k => primLower.has(k.toLowerCase()));
+                if (overlap.length) {
+                    out.push({ code: 'selective_conflict', severity: 'high', uid: e.uid, label: `${label}: คีย์รองแบบห้ามมีซ้ำกับคีย์หลัก (${overlap.slice(0, 3).join(', ')})` });
+                }
+            } else if (logic === LOGIC.AND_ALL) {
+                const scripts = new Set(sec.filter(k => !parseRegexKey(k)).map(scriptOfKey).filter(Boolean));
+                if (scripts.size >= 2) {
+                    out.push({ code: 'selective_conflict', severity: 'mid', uid: e.uid, label: `${label}: คีย์รองแบบต้องมีครบทุกคำปนกันหลายภาษา (${[...scripts].join('/')})` });
+                }
+            }
+        }
+        for (const g of groupsOf(e)) {
+            if (!byGroup.has(g)) byGroup.set(g, []);
+            byGroup.get(g).push(e);
+        }
+    }
+
+    for (const [g, members] of byGroup) {
+        if (members.length === 1) {
+            out.push({ code: 'solo_group', severity: 'low', uid: members[0].uid, uids: [members[0].uid], label: `กลุ่ม “${g}” มีสมาชิกแค่ 1 เอนทรี (${nameOf(members[0])})` });
+            continue;
+        }
+        const hasConst = members.some(e => e.constant);
+        const hasKey = members.some(e => !e.constant);
+        if (hasConst && hasKey) {
+            out.push({ code: 'mixed_group', severity: 'mid', uids: members.map(e => e.uid), label: `กลุ่ม “${g}” ปนกันระหว่างติดตลอดกับคีย์เวิร์ด (${members.length} เอนทรี)` });
+        }
+        const overrides = members.filter(e => e.groupOverride);
+        if (overrides.length >= 2) {
+            const byOrder = new Map();
+            for (const e of overrides) {
+                const ord = num(e.order, 100);
+                if (!byOrder.has(ord)) byOrder.set(ord, []);
+                byOrder.get(ord).push(e);
+            }
+            for (const [ord, tied] of byOrder) {
+                if (tied.length >= 2) {
+                    out.push({ code: 'override_tie', severity: 'mid', uids: tied.map(e => e.uid), label: `กลุ่ม “${g}” มี groupOverride ชนกันที่ order=${ord} (${tied.map(nameOf).slice(0, 3).join(', ')})` });
+                }
+            }
+        }
+    }
+    return out;
+}
 
 const SEVERITY_RANK = { high: 0, mid: 1, low: 2 };
 let changeSeq = 0;
@@ -685,6 +810,40 @@ export function diagnose(entries, ctx = {}) {
     const issues = [];
     const byUid = new Map(entries.map(e => [e.uid, e]));
 
+    // 0) Thai Unicode hygiene: zero-width characters & Thai vowel normalization variants in keys
+    {
+        const hasUnicodeNoise = s => /[\u200B-\u200D\u2060\uFEFF]|เเ|\u0E4D[\u0E48-\u0E4B]?\u0E32/.test(String(s ?? ''));
+        const changes = [];
+        for (const e of entries) {
+            for (const field of ['key', 'keysecondary']) {
+                const before = e[field] ?? [];
+                if (!before.some(k => !parseRegexKey(String(k ?? '').trim()) && hasUnicodeNoise(k))) continue;
+                const after = [];
+                const seen = new Set();
+                for (const raw of before) {
+                    const s = String(raw ?? '');
+                    const norm = parseRegexKey(s.trim()) ? s : normalizeThaiText(s);
+                    if (!norm) continue;
+                    const lk = norm.toLowerCase();
+                    if (seen.has(lk)) continue;
+                    seen.add(lk);
+                    after.push(norm);
+                }
+                if (JSON.stringify(before) !== JSON.stringify(after)) {
+                    changes.push(change({ op: 'set', uid: e.uid, field, value: after, label: `${nameOf(e)}: ล้างอักขระล่องหน/สระไทยผิดรูปใน${field === 'key' ? 'คีย์หลัก' : 'คีย์รอง'}` }));
+                }
+            }
+        }
+        if (changes.length) issues.push({
+            id: 'unicode', kind: 'safe', short: 'ล้างอักขระล่องหนและสระไทยผิดรูป', severity: 'mid',
+            fix: 'ลบอักขระล่องหน (zero-width) และปรับสระไทยที่พิมพ์ผิดรูป (เเ→แ, ํา→ำ, ํ้า→้ำ) โดยไม่ลบคีย์ทิ้ง',
+            tradeoff: 'ไม่มีข้อเสีย คำเดิมอยู่ครบและจับคู่ในแชทได้ตรงขึ้น',
+            title: `คีย์มีอักขระล่องหนหรือสระไทยผิดรูป ${changes.length} จุด`,
+            why: 'SillyTavern เทียบคีย์ตรงตัวทีละอักขระ ถ้ามี zero-width หรือพิมพ์ เเ แทน แ / ํา แทน ำ คีย์จะไม่เคยติดแม้หน้าตาเหมือนกัน',
+            changes,
+        });
+    }
+
     // 1) messy keys: "a, b" in one key, quotes, blanks, repeats
     {
         const changes = [];
@@ -703,6 +862,53 @@ export function diagnose(entries, ctx = {}) {
             tradeoff: 'ไม่มีข้อเสีย คำที่ตั้งใจไว้ยังอยู่ครบ', title: `คีย์รูปแบบเพี้ยน ${changes.length} จุด`,
             why: 'มีคีย์ที่หลายคำรวมอยู่ในช่องเดียว (เช่น "Noel, Noely") มีเครื่องหมายคำพูดติดมา หรือซ้ำกัน ST จะมองทั้งก้อนเป็นคำเดียว เลยไม่เคยติด',
             changes,
+        });
+    }
+
+    // 1b) Thai spelling consistency across entries (length >= 4, edit distance <= 1)
+    {
+        const thaiKeyOwners = new Map();
+        for (const e of live) {
+            for (const raw of e.key ?? []) {
+                const k = normalizeThaiText(raw);
+                if (!k || parseRegexKey(k) || !THAI.test(k) || [...k].length < 4) continue;
+                if (!thaiKeyOwners.has(k)) thaiKeyOwners.set(k, new Set());
+                thaiKeyOwners.get(k).add(nameOf(e));
+            }
+        }
+        const skeleton = s => s.replace(/[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]/g, '');
+        const editDistAtMost1 = (a, b) => {
+            const ca = [...a], cb = [...b];
+            if (Math.abs(ca.length - cb.length) > 1) return false;
+            let i = 0, j = 0, diff = 0;
+            while (i < ca.length && j < cb.length) {
+                if (ca[i] === cb[j]) { i++; j++; continue; }
+                if (++diff > 1) return false;
+                if (ca.length > cb.length) i++;
+                else if (cb.length > ca.length) j++;
+                else { i++; j++; }
+            }
+            if (i < ca.length || j < cb.length) diff++;
+            return diff === 1;
+        };
+        const keys = [...thaiKeyOwners.keys()];
+        const pairs = [];
+        for (let i = 0; i < keys.length && pairs.length < 15; i++) {
+            const a = keys[i], sa = skeleton(a);
+            for (let j = i + 1; j < keys.length && pairs.length < 15; j++) {
+                const b = keys[j];
+                if (sa === skeleton(b) || editDistAtMost1(a, b)) {
+                    const oa = [...thaiKeyOwners.get(a)][0], ob = [...thaiKeyOwners.get(b)][0];
+                    pairs.push(`“${a}” (${oa}) ↔ “${b}” (${ob})`);
+                }
+            }
+        }
+        if (pairs.length) issues.push({
+            id: 'thaiSpelling', kind: 'info', short: 'สะกดชื่อไทยไม่ตรงกัน', severity: 'low',
+            title: `พบคีย์ภาษาไทยที่สะกดต่างกันเล็กน้อย ${pairs.length} คู่`,
+            why: 'ชื่อเดียวกันที่สะกดต่างกันในเล่ม (เช่น โคดี้/โคดี หรือ มาร์ค/มาร์ก) ทำให้อภิธานชื่อไม่สม่ำเสมอและบางเอนทรีอาจไม่ติด',
+            examples: pairs.slice(0, 8),
+            changes: [],
         });
     }
 
@@ -755,10 +961,33 @@ export function diagnose(entries, ctx = {}) {
                 }));
             }
         }
+        // Cross-book pairs with high key overlap (Jaccard >= 0.6 and >= 2 shared keys) even when titles differ
+        const keySets = live.map(e => ({ e, set: new Set((e.key ?? []).map(k => String(k).trim().toLowerCase()).filter(Boolean)) })).filter(x => x.set.size >= 2);
+        for (let i = 0; i < keySets.length; i++) {
+            for (let j = i + 1; j < keySets.length; j++) {
+                const a = keySets[i], b = keySets[j];
+                if (used.has(a.e) || used.has(b.e)) continue;
+                if ((a.e._src ?? '') === (b.e._src ?? '')) continue;
+                let shared = 0;
+                for (const k of a.set) if (b.set.has(k)) shared++;
+                if (shared < 2) continue;
+                const jaccard = shared / (a.set.size + b.set.size - shared);
+                if (jaccard < 0.6) continue;
+                const [keep, drop] = a.e.content.length >= b.e.content.length ? [a.e, b.e] : [b.e, a.e];
+                used.add(drop);
+                dupPairs.push([keep, drop]);
+                const where = keep._src && drop._src ? ` (${drop._src} → ${keep._src})` : '';
+                changes.push(change({
+                    op: 'merge', uid: drop.uid, into: keep.uid,
+                    checked: false,
+                    label: `รวม “${drop.comment}” เข้ากับ “${keep.comment}”${where} — คีย์ซ้ำกัน ${Math.round(jaccard * 100)}% (ตรวจก่อนรวม)`,
+                }));
+            }
+        }
         if (changes.length) issues.push({
             id: 'dupes', kind: 'safe', short: 'รวมเอนทรีที่ซ้ำกัน', severity: 'mid',
             fix: 'รวมเนื้อหาของทั้งสองไว้ในเอนทรีที่ยาวกว่า และรวมคีย์ของทั้งสอง ตัวที่สั้นกว่าถูกลบ',
-            tradeoff: 'เอนทรีที่รวมแล้วยาวขึ้น แต่ไม่ติดซ้ำ 2 ที่ คู่ที่ชื่อแค่คล้ายกันหรือตั้งค่าต่างกัน (เช่น selectiveLogic, ตำแหน่ง, order, กลุ่ม, probability) จะไม่ติ๊กให้อัตโนมัติ', title: `เรื่องเดียวกันเขียนไว้ 2 ที่ ${changes.length} คู่`,
+            tradeoff: 'เอนทรีที่รวมแล้วยาวขึ้น แต่ไม่ติดซ้ำ 2 ที่ คู่ที่ชื่อแค่คล้ายกัน คีย์ซ้ำแต่ชื่อต่าง หรือตั้งค่าต่างกัน จะไม่ติ๊กให้อัตโนมัติ', title: `เรื่องเดียวกันเขียนไว้ 2 ที่ ${changes.length} คู่`,
             why: 'คีย์ของทั้งสองตัวทับกัน พอพูดถึงเรื่องนี้จะติดทั้งคู่ กินโทเคน 2 เท่า และถ้าเนื้อหาไม่ตรงกัน โมเดลจะสับสน รวมเป็นเอนทรีเดียว: เอาเนื้อหามาต่อกันและรวมคีย์',
             changes,
         });
@@ -822,9 +1051,10 @@ export function diagnose(entries, ctx = {}) {
         });
     }
 
-    // 4) generic words / numbers / very short keys
+    // 4) generic words / numbers / very short keys (two-tier GENERIC_WORDS vs AMBIGUOUS_NAME_WORDS + DF check)
     {
         const changes = [];
+        const minDf = Math.max(2, Math.ceil(live.length * 0.25));
         for (const e of live) {
             if (e.constant) continue;
             for (const k of e.key ?? []) {
@@ -832,14 +1062,25 @@ export function diagnose(entries, ctx = {}) {
                 const t = String(k).trim();
                 const lk = t.toLowerCase();
                 let why = null;
+                let autoTick = true;
                 if (/^#?\d+$/.test(t)) why = 'ตัวเลขอย่างเดียว';
                 else if (!THAI.test(t) && t.length <= 2) why = 'สั้นเกินไป';
                 else if (THAI.test(t) && ctx.isThaiDictWord?.(t) && [...t].length <= 4) why = 'คำไทยสั้นที่ไปติดกลางคำอื่นได้';
-                else if (!THAI.test(t) && (COMMON_WORDS.has(lk) || (t === lk && /^[a-z][a-z'-]+$/.test(t)))) why = 'คำทั่วไป';
+                else if (!THAI.test(t) && GENERIC_WORDS.has(lk)) why = 'คำทั่วไป';
+                else if (!THAI.test(t) && AMBIGUOUS_NAME_WORDS.has(lk)) {
+                    why = 'คำทั่วไปที่อาจเป็นชื่อตัวละคร (ตรวจก่อนลบ)';
+                    autoTick = false;
+                } else if (!THAI.test(t) && t === lk && /^[a-z][a-z'-]+$/.test(t)) {
+                    // Use Document Frequency across live entries so rare lowercase romaji/pinyin keys are not auto-ticked
+                    if (live.length >= 4) {
+                        const df = live.filter(o => o !== e && reachOf.get(o).has(e) && keyMatches(subMacros(o.content, names), t, opts)).length;
+                        if (df >= minDf) why = `คำตัวเล็กที่โผล่ใน ${df} เอนทรี`;
+                    }
+                }
                 if (!why) continue;
                 if (changes.some(c => c.uid === e.uid && c.key === k)) continue;
                 const left = (e.key ?? []).filter(x => x !== k).length;
-                changes.push(change({ op: 'removeKey', uid: e.uid, key: k, checked: left > 0, label: `${nameOf(e)}: ลบคีย์ “${k}” (${why})${left ? '' : ' — เป็นคีย์เดียวที่มี'}` }));
+                changes.push(change({ op: 'removeKey', uid: e.uid, key: k, checked: autoTick && left > 0, label: `${nameOf(e)}: ลบคีย์ “${k}” (${why})${left ? '' : ' — เป็นคีย์เดียวที่มี'}` }));
             }
         }
         // don't list again what "everywhere" already covers
@@ -848,8 +1089,8 @@ export function diagnose(entries, ctx = {}) {
         if (left.length) issues.push({
             id: 'generic', kind: 'keys', short: 'ลบคีย์ที่เป็นคำทั่วไป', severity: 'mid',
             fix: 'ลบคำทั่วไปออกจากคีย์ เหลือชื่อเฉพาะไว้ให้ติด',
-            tradeoff: 'ต้องพูดชื่อเฉพาะถึงจะติด เช่นลบ “Mom” ของ Dana แล้ว ต้องพูดว่า Dana ถึงจะติด คีย์ที่เป็นคีย์เดียวของเอนทรีจะไม่ติ๊กไว้ให้', title: `คีย์เป็นคำทั่วไป ${left.length} คีย์`,
-            why: 'คำอย่าง park, coach, library, #11 หรือคำที่ขึ้นต้นตัวเล็ก ใช้กันในประโยคปกติ เอนทรีเลยติดทั้งที่เรื่องไม่ได้พูดถึงสิ่งนั้น ลบคีย์พวกนี้ทิ้ง ยังเหลือชื่อเต็มให้ติดอยู่',
+            tradeoff: 'ต้องพูดชื่อเฉพาะถึงจะติด เช่นลบ “Mom” ของ Dana แล้ว ต้องพูดว่า Dana ถึงจะติด คีย์ที่เป็นคีย์เดียวหรืออาจเป็นชื่อตัวละครจะไม่ติ๊กไว้ให้', title: `คีย์เป็นคำทั่วไป ${left.length} คีย์`,
+            why: 'คำอย่าง coach, library, #11 หรือคำตัวเล็กที่โผล่บ่อยในหลายเอนทรี ใช้กันในประโยคปกติ เอนทรีเลยติดทั้งที่เรื่องไม่ได้พูดถึงสิ่งนั้น ลบคีย์พวกนี้ทิ้ง ยังเหลือชื่อเต็มให้ติดอยู่',
             changes: left,
         });
     }
@@ -896,6 +1137,43 @@ export function diagnose(entries, ctx = {}) {
         });
     }
 
+    // 5b) self-recursion: entry's own content triggers its own key when neither preventRecursion nor excludeRecursion is set
+    {
+        const changes = [];
+        for (const e of live) {
+            if (e.constant || e.preventRecursion || e.excludeRecursion) continue;
+            const text = subMacros(e.content, names);
+            const hit = firingKey(e, text, opts);
+            if (hit !== null) {
+                changes.push(change({
+                    op: 'set', uid: e.uid, field: 'preventRecursion', value: true,
+                    label: `${nameOf(e)}: คีย์ “${hit}” อยู่ในเนื้อหาตัวเอง (เปิด Prevent further recursion)`,
+                }));
+            }
+        }
+        if (changes.length) issues.push({
+            id: 'selfrec', kind: 'safe', short: 'กันเอนทรีวนเรียกตัวเอง', severity: 'high',
+            fix: 'เปิด “Prevent further recursion” ให้เอนทรีที่เนื้อหาตรงกับคีย์ของตัวเอง',
+            tradeoff: 'เนื้อหาของเอนทรีนี้จะไม่ถูกนำไปสแกนหาคีย์ต่อ แต่ตัวยังติดจากแชทได้ตามปกติ',
+            title: `เอนทรีมีคีย์ตัวเองอยู่ในเนื้อหา ${changes.length} เอนทรี`,
+            why: 'เมื่อเปิด recursion เอนทรีที่มีคีย์ของตัวเองในเนื้อหาอาจกระตุ้นรอบสแกนซ้ำโดยไม่จำเป็น การเปิด Prevent further recursion ช่วยตัดวงจรนี้ได้ทันที',
+            changes,
+        });
+    }
+
+    // 5c) dead logic / contradictory configurations
+    {
+        const dead = findDeadLogicIssues(live, { maxRecursionSteps: ctx.maxRecursionSteps ?? 0 });
+        if (dead.length) issues.push({
+            id: 'deadlogic', kind: 'info', short: 'เงื่อนไขขัดแย้ง/ไม่มีวันติด',
+            severity: dead.some(d => d.severity === 'high') ? 'high' : 'mid',
+            title: `พบเงื่อนไขที่ขัดแย้งหรือไม่มีวันติด ${dead.length} จุด`,
+            why: 'เอนทรีหรือกลุ่มที่ตั้งค่าขัดแย้งกัน (เช่น delayUntilRecursion ร่วมกับ excludeRecursion, probability 0%, Outlet ว่าง, คีย์รองขัดกัน หรือกลุ่มที่ชนกัน) จะทำให้ไม่ติดหรือสุ่มผิดพลาด',
+            examples: dead.slice(0, 8).map(d => d.label),
+            changes: [],
+        });
+    }
+
     // 6) recursion chains
     {
         const links = new Map(); // entry -> entries its content triggers
@@ -914,8 +1192,9 @@ export function diagnose(entries, ctx = {}) {
                 return seen.size - 1;
             };
             // the full reach of every entry is slow on big books; the biggest chains start at the entries that link most
-            const ranked = [...links.keys()].sort((a, b) => links.get(b).length - links.get(a).length).slice(0, 40)
-                .map(e => ({ e, n: reach(e) })).sort((a, b) => b.n - a.n);
+            const byFanOut = [...links.keys()].sort((a, b) => links.get(b).length - links.get(a).length);
+            const ranked = byFanOut.slice(0, 40)
+                .map(e => ({ e, n: reach(e), direct: links.get(e).length })).sort((a, b) => b.n - a.n || b.direct - a.direct);
             const top = ranked[0];
             // Trace multi-hop upstream ancestors of any delayUntilRecursion entry so none are auto-ticked
             const rev = new Map();
@@ -935,13 +1214,14 @@ export function diagnose(entries, ctx = {}) {
             }
             const delaySources = [];
             const safeSources = [];
-            for (const src of links.keys()) {
+            for (const src of byFanOut) {
                 if (delayAncestors.has(src)) delaySources.push(src);
                 else safeSources.push(src);
             }
+            const hubs = safeSources.filter(e => links.get(e).length >= 3);
             const changes = [];
             if (safeSources.length) {
-                changes.push(change({ op: 'setAll', field: 'preventRecursion', value: true, uids: safeSources.map(e => e.uid), label: `เปิด Prevent further recursion ให้ ${safeSources.length} เอนทรีที่ลากตัวอื่น` }));
+                changes.push(change({ op: 'setAll', field: 'preventRecursion', value: true, uids: safeSources.map(e => e.uid), label: `เปิด Prevent further recursion ให้ ${safeSources.length} เอนทรีที่ลากตัวอื่น${hubs.length ? ` (ตัวกระจายหลัก ${hubs.length} ตัว)` : ''}` }));
             }
             if (delaySources.length) {
                 changes.push(change({ op: 'setAll', field: 'preventRecursion', value: true, checked: false, uids: delaySources.map(e => e.uid), label: `เปิด Prevent further recursion ให้ ${delaySources.length} เอนทรีที่ลากเอนทรีแบบ delayUntilRecursion (ไม่ติ๊กให้ — ถ้าเปิด เอนทรีปลายทางจะไม่มีวันติด)` }));
@@ -955,7 +1235,7 @@ export function diagnose(entries, ctx = {}) {
                 title: `ลูกโซ่ recursion: ติด 1 เอนทรี ลากตามมาได้ถึง ${top.n} เอนทรี`,
                 why: 'เนื้อหาของเอนทรีมีชื่อของเอนทรีอื่น พอเอนทรีหนึ่งติด ST จะเอาเนื้อหาไปสแกนต่อ แล้วดึงเอนทรีอื่นตามมาเป็นทอด ๆ JanitorAI ไม่มีระบบนี้ บอทที่ทำมาจากที่นั่นจึงไม่ได้เขียนเผื่อ' +
                     (ctx.recursive === false ? ' (ตอนนี้ ST ของเราปิด recursion อยู่ แต่คนที่เอาไปใช้ต่ออาจเปิดไว้)' : ''),
-                examples: ranked.slice(0, 3).map(r => `${nameOf(r.e)} → ${links.get(r.e).slice(0, 4).map(nameOf).join(', ')}${links.get(r.e).length > 4 ? ` +${links.get(r.e).length - 4}` : ''} (รวมทอดต่อ ๆ ไป ${r.n})`),
+                examples: ranked.slice(0, 3).map(r => `${nameOf(r.e)} (${r.direct} ตัวตรง) → ${links.get(r.e).slice(0, 4).map(nameOf).join(', ')}${links.get(r.e).length > 4 ? ` +${links.get(r.e).length - 4}` : ''} (รวมทอดต่อ ๆ ไป ${r.n})`),
                 changes,
             });
         }
@@ -1170,16 +1450,59 @@ export function summarize(entries) {
  * @param {any[]} activated entries in activation order (each with .world)
  * @param {Record<string, number>} caps book name -> max entries
  */
-export function overCap(activated, caps) {
+export function overCap(activated, caps, { countGroupsOnce = true, stickyKeys = null } = {}) {
     const drop = [];
-    const count = new Map();
-    for (const e of activated) if (caps[e.world] > 0) count.set(e.world, (count.get(e.world) ?? 0) + 1);
+    const sticky = stickyKeys instanceof Set ? stickyKeys : stickyKeys ? new Set(stickyKeys) : null;
+    if (!countGroupsOnce) {
+        const count = new Map();
+        for (const e of activated) if (caps[e.world] > 0) count.set(e.world, (count.get(e.world) ?? 0) + 1);
+        for (let i = activated.length - 1; i >= 0; i--) {
+            const e = activated[i];
+            const n = count.get(e.world);
+            if (!n || n <= caps[e.world] || e.constant || sticky?.has(`${e.world}.${e.uid}`)) continue;
+            drop.push(e);
+            count.set(e.world, n - 1);
+        }
+        return drop;
+    }
+
+    // Track per-book slot counts: each ungrouped entry = 1 slot, each unique group = 1 slot
+    const state = new Map(); // world -> { ungrouped: number, groups: Map<string, Set<any>> }
+    const bookState = w => {
+        if (!state.has(w)) state.set(w, { ungrouped: 0, groups: new Map() });
+        return state.get(w);
+    };
+    const slots = w => {
+        const st = state.get(w);
+        return st ? st.ungrouped + st.groups.size : 0;
+    };
+    for (const e of activated) {
+        if (!(caps[e.world] > 0)) continue;
+        const st = bookState(e.world);
+        const gs = groupsOf(e);
+        if (!gs.length) { st.ungrouped++; continue; }
+        for (const g of gs) {
+            if (!st.groups.has(g)) st.groups.set(g, new Set());
+            st.groups.get(g).add(e);
+        }
+    }
     for (let i = activated.length - 1; i >= 0; i--) {
         const e = activated[i];
-        const n = count.get(e.world);
-        if (!n || n <= caps[e.world] || e.constant) continue;
+        const cap = caps[e.world];
+        if (!(cap > 0) || slots(e.world) <= cap || e.constant || sticky?.has(`${e.world}.${e.uid}`)) continue;
+        const st = state.get(e.world);
+        const gs = groupsOf(e);
         drop.push(e);
-        count.set(e.world, n - 1);
+        if (!gs.length) {
+            st.ungrouped = Math.max(0, st.ungrouped - 1);
+        } else {
+            for (const g of gs) {
+                const mem = st.groups.get(g);
+                if (!mem) continue;
+                mem.delete(e);
+                if (!mem.size) st.groups.delete(g);
+            }
+        }
     }
     return drop;
 }
@@ -1294,7 +1617,8 @@ export function keyWarnings(key, { names = {}, isThaiDictWord = null } = {}) {
     else if (/^#?\d+$/.test(k)) out.push({ level: 'warn', text: 'เป็นตัวเลขอย่างเดียว ติดกับตัวเลขในประโยคปกติ' });
     else if (!THAI.test(k) && k.length <= 2) out.push({ level: 'warn', text: 'สั้นเกินไป ไปติดกับคำอื่นง่าย' });
     else if (THAI.test(k) && isThaiDictWord?.(k) && [...k].length <= 4) out.push({ level: 'warn', text: 'คำไทยสั้น ไปติดกลางคำอื่นได้ (เช่น “ยา” ใน “พยายาม”)' });
-    else if (!THAI.test(k) && !/\s/.test(k) && COMMON_WORDS.has(lk)) out.push({ level: 'warn', text: 'คำทั่วไป ติดทั้งที่เรื่องไม่ได้พูดถึง' });
+    else if (!THAI.test(k) && !/\s/.test(k) && GENERIC_WORDS.has(lk)) out.push({ level: 'warn', text: 'คำทั่วไป ติดทั้งที่เรื่องไม่ได้พูดถึง' });
+    else if (!THAI.test(k) && !/\s/.test(k) && AMBIGUOUS_NAME_WORDS.has(lk)) out.push({ level: 'info', text: 'คำทั่วไปที่อาจเป็นชื่อตัวละครด้วย ตรวจดูก่อนลบ' });
     else if (!THAI.test(k) && !/\s/.test(k) && k === lk && /^[a-z][a-z'-]+$/.test(k)) out.push({ level: 'info', text: 'คำตัวเล็กทั่วไป อาจติดบ่อยกว่าที่ตั้งใจ' });
     return out;
 }
@@ -1386,31 +1710,48 @@ Keep any thinking brief. Output JSON only — no markdown, no commentary.`;
 
 export const LANG_LABEL = { en: 'อังกฤษ', ja: 'ญี่ปุ่น', de: 'เยอรมัน', fr: 'ฝรั่งเศส', it: 'อิตาลี', es: 'สเปน', pt: 'โปรตุเกส', ru: 'รัสเซีย', zh: 'จีน', ko: 'เกาหลี', nl: 'ดัตช์', ar: 'อาหรับ', la: 'ละติน', el: 'กรีก', sv: 'สวีเดน', pl: 'โปแลนด์', th: 'ไทย' };
 
+const KNOWN_ACRONYMS = new Set([
+    'USA', 'UK', 'EU', 'UN', 'FBI', 'CIA', 'NSA', 'NPC', 'RPG', 'JRPG', 'MMO',
+    'HP', 'MP', 'XP', 'EXP', 'SP', 'AP', 'AI', 'UI', 'UX', 'ID', 'IP', 'OS', 'PC', 'TV', 'VIP',
+    'CEO', 'CTO', 'COO', 'CFO', 'FAQ', 'DIY', 'ETA', 'FYI', 'ASAP', 'TBA', 'TBD',
+    'POV', 'AU', 'OC', 'OOC', 'IC', 'DM', 'GM', 'NSFW', 'SFW', 'ST', 'WI', 'LLM', 'API',
+    'JSON', 'HTML', 'CSS', 'URL', 'HTTP', 'HTTPS', 'PDF', 'PNG', 'JPG', 'GIF',
+    'MB', 'GB', 'KB', 'CM', 'MM', 'KM', 'KG', 'LB', 'AM', 'PM', 'BC', 'AD', 'CE', 'BCE',
+    'DNA', 'RNA', 'MRI', 'ICU', 'ER', 'EMS', 'SWAT', 'NYPD', 'LAPD', 'NASA', 'NATO', 'WHO', 'IMF',
+    'NBA', 'NFL', 'MLB', 'NHL', 'FIFA', 'NCAA', 'UFC', 'WWE', 'MVP', 'EMC',
+]);
+
 /**
  * The proper names of an entry worth turning into Thai: the subject in its title, and
- * Title-Case keys ("Garrick Voss", "Weld"). Descriptive lower-case keys, numbers, acronyms
- * and common words are skipped (they are not names, or Thai writers keep them in Latin).
+ * Title-Case keys ("Garrick Voss", "Weld"). Descriptive lower-case keys, numbers, known acronyms
+ * and common words (unless matching the entry's title) are skipped.
  */
 export function properNames(entry, { max = 6 } = {}) {
     const out = [];
     const seen = new Set();
+    // the title only counts when it is also a key ("Weld"), or the entry has no Latin key at all:
+    // titles are often topics ("Season Structure") or carry a role ("Head Coach Raymond Hale")
+    const title = titleParts(String(entry.comment ?? '').replace(/^\[[^\]]*\]\s*/, ''))[0] ?? '';
+    const titleLower = title.toLowerCase();
     const add = n => {
         const t = String(n ?? '').trim();
         const k = t.toLowerCase();
         if (!t || seen.has(k) || THAI.test(t) || !/[A-Za-z]/.test(t) || parseRegexKey(t)) return;
-        if (/^#?\d+$/.test(t) || /^[A-Z0-9]{2,5}$/.test(t)) return;           // numbers, acronyms
+        if (/^#?\d+$/.test(t)) return; // numbers
+        if (/^[A-Z0-9]{2,5}$/.test(t)) {
+            if (KNOWN_ACRONYMS.has(t)) return;
+            // Allow ALL-CAPS proper names (e.g. WELD, SORA, KAI, MAX) when they contain vowels or match the title
+            if (!/[AEIOUY]/.test(t) && k !== titleLower) return;
+        }
         const words = t.split(/\s+/);
         if (!words.every(w => /^[A-Z0-9(]/.test(w) || /^(of|the|de|von|van|da|di|del|la|le|du|and|&|-)$/i.test(w))) return; // not a name
-        if (words.length === 1 && COMMON_WORDS.has(k)) return;
+        if (words.length === 1 && COMMON_WORDS.has(k) && k !== titleLower) return;
         seen.add(k);
         out.push(t);
     };
-    // the title only counts when it is also a key ("Weld"), or the entry has no Latin key at all:
-    // titles are often topics ("Season Structure") or carry a role ("Head Coach Raymond Hale")
-    const title = titleParts(String(entry.comment ?? '').replace(/^\[[^\]]*\]\s*/, ''))[0] ?? '';
     const keys = (entry.key ?? []).map(k => String(k).trim());
     const latinKeys = keys.filter(k => /[A-Za-z]/.test(k) && !THAI.test(k));
-    if (!latinKeys.length || latinKeys.some(k => k.toLowerCase() === title.toLowerCase())) add(title);
+    if (!latinKeys.length || latinKeys.some(k => k.toLowerCase() === titleLower)) add(title);
     for (const k of keys) add(k);
     return out.slice(0, max);
 }
@@ -1562,22 +1903,69 @@ export function preferThaiKey(keys, key) {
 
 /**
  * Problems with a proposed Thai key. Thai has no spaces, so a key also matches inside any
- * longer key of another entry ("มาร์ค" fires on "มาร์คัส").
+ * longer key of another entry ("มาร์ค" fires on "มาร์คัส") or inside unrelated Thai words in content.
  */
 export function vetThaiKey(key, entry, entries, ctx = {}) {
     const out = keyWarnings(key, ctx).filter(w => w.level !== 'info');
-    const k = String(key).toLowerCase();
+    const k = normalizeThaiText(key).toLowerCase();
+    if (!k) return out;
     const clash = [];
+    const contentHits = [];
+    const checkContent = THAI.test(k) && [...k].length <= 5;
     for (const o of entries) {
         if (o === entry || o.uid === entry.uid || isGlossary(o)) continue;
         for (const ok of o.key ?? []) {
-            const lo = String(ok).toLowerCase();
+            const lo = normalizeThaiText(ok).toLowerCase();
             if (!THAI.test(lo)) continue;
             if (lo === k || lo.includes(k)) { clash.push(titleParts(o.comment)[0] || `#${o.uid}`); break; }
         }
+        if (checkContent && contentHits.length < 3) {
+            const text = String(o.content ?? '');
+            const idx = text.toLowerCase().indexOf(k);
+            if (idx >= 0) {
+                // Extract the surrounding Thai token to see if it is embedded inside a longer word
+                let a = idx, b = idx + k.length;
+                while (a > 0 && THAI.test(text[a - 1])) a--;
+                while (b < text.length && THAI.test(text[b])) b++;
+                const token = text.slice(a, b);
+                if (token.length > k.length && token.length <= 24 && !contentHits.includes(token)) {
+                    contentHits.push(token);
+                }
+            }
+        }
     }
     if (clash.length) out.push({ level: 'warn', text: `ไปติดตอนพูดถึง ${[...new Set(clash)].slice(0, 3).join(', ')} ด้วย` });
+    if (contentHits.length) out.push({ level: 'warn', text: `พบซ้อนอยู่ในคำอื่นในเล่ม เช่น ${contentHits.map(t => `“${t}”`).join(', ')}` });
     return out;
+}
+
+/**
+ * Build a WebKit-safe negative-lookahead regex key (no lookbehind) for prefix collisions,
+ * e.g. ("มาร์ค", ["มาร์คัส", "มาร์คิน"]) -> { pattern: "/มาร์ค(?!ัส|ิน)/", suffixes: ["ัส", "ิน"], hasMidCollision: false }.
+ */
+export function toNegativeLookaheadKey(key, collidingKeys = []) {
+    const base = normalizeThaiText(key);
+    if (!base) return { pattern: null, suffixes: [], hasMidCollision: false };
+    const baseLower = base.toLowerCase();
+    const suffixSet = new Set();
+    let hasMidCollision = false;
+    for (const raw of collidingKeys ?? []) {
+        const ck = normalizeThaiText(raw);
+        if (!ck) continue;
+        const ckl = ck.toLowerCase();
+        if (ckl === baseLower) continue;
+        if (ckl.startsWith(baseLower)) {
+            const suf = ck.slice(base.length);
+            if (suf) suffixSet.add(suf);
+        } else if (ckl.includes(baseLower)) {
+            hasMidCollision = true;
+        }
+    }
+    const suffixes = [...suffixSet].sort((a, b) => b.length - a.length);
+    if (!suffixes.length) return { pattern: null, suffixes: [], hasMidCollision };
+    const flags = /[A-Za-z]/.test(base) ? 'i' : '';
+    const pattern = `/${escapeRegex(base)}(?!${suffixes.map(escapeRegex).join('|')})/${flags}`;
+    return { pattern, suffixes, hasMidCollision };
 }
 
 // ---------------------------------------------------------------- glossary of names
@@ -2109,19 +2497,20 @@ export function matchEntries(oldList, newList) {
         return inter / (a.size + b.size - inter);
     };
 
-    const pass = (by, keyOf) => {
+    const origTitleKey = e => String(e?.extensions?.[ORIG_TITLE_KEY] ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const pass = (by, oldKeyOf, newKeyOf = oldKeyOf) => {
         const oldPool = new Map();
         const newPool = new Map();
         for (const e of olds) {
             if (takenOld.has(e)) continue;
-            const k = keyOf(e);
+            const k = oldKeyOf(e);
             if (!k) continue;
             if (!oldPool.has(k)) oldPool.set(k, []);
             oldPool.get(k).push(e);
         }
         for (const e of news) {
             if (takenNew.has(e)) continue;
-            const k = keyOf(e);
+            const k = newKeyOf(e);
             if (!k || !oldPool.has(k)) continue;
             if (!newPool.has(k)) newPool.set(k, []);
             newPool.get(k).push(e);
@@ -2129,7 +2518,7 @@ export function matchEntries(oldList, newList) {
         for (const [k, nList] of newPool) {
             const oList = oldPool.get(k);
             if (!oList?.length) continue;
-            const okPair = (o, n) => by !== 'bare' || compatibleBare(o, n);
+            const okPair = (o, n) => (by !== 'bare' && by !== 'origTitle') || compatibleBare(o, n);
             if (oList.length === 1 && nList.length === 1) {
                 const old = oList[0], next = nList[0];
                 if (!okPair(old, next)) continue;
@@ -2164,6 +2553,7 @@ export function matchEntries(oldList, newList) {
         }
     };
     pass('title', fullTitle);
+    pass('origTitle', origTitleKey, fullTitle);
     pass('bare', bareTitleKey);
     pass('content', contentKey);
 
@@ -2216,7 +2606,7 @@ export function updatedEntry(old, next, { keepKeys = true, keepSecondaryKeys = k
     if (!keepSettings) {
         for (const k of SETTING_FIELDS) if (k in next) out[k] = structuredClone(next[k]);
         const keep = Object.fromEntries(
-            [CATEGORY_KEY, REMOVED_KEYS_KEY]
+            [CATEGORY_KEY, REMOVED_KEYS_KEY, ORIG_TITLE_KEY]
                 .filter(k => old.extensions?.[k] !== undefined)
                 .map(k => [k, structuredClone(old.extensions[k])]),
         );
@@ -2310,6 +2700,24 @@ export function applyUpdate(world, rows, template = ENTRY_DEFAULTS) {
         counts.added++;
     }
     return { world: out, counts };
+}
+
+/** Dry-run trigger & token preview comparing the current book against the proposed update rows on sample chat text. */
+export function previewUpdateTriggers(oldWorld, rows, sampleText, simOpts = {}, template = ENTRY_DEFAULTS) {
+    const { world: nextWorld } = applyUpdate(oldWorld, rows, template);
+    const before = simulate(entriesOf(oldWorld), sampleText, simOpts);
+    const after = simulate(entriesOf(nextWorld), sampleText, simOpts);
+    const beforeNames = new Set(before.hits.map(h => nameOf(h.entry)));
+    const afterNames = new Set(after.hits.map(h => nameOf(h.entry)));
+    return {
+        beforeCount: before.hits.length,
+        afterCount: after.hits.length,
+        beforeTokens: before.tokens,
+        afterTokens: after.tokens,
+        tokenDelta: after.tokens - before.tokens,
+        addedHits: [...afterNames].filter(n => !beforeNames.has(n)),
+        droppedHits: [...beforeNames].filter(n => !afterNames.has(n)),
+    };
 }
 
 /**

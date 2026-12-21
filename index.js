@@ -34,7 +34,7 @@ import { installThemePalette } from './theme-palette.js';
 import { installNightAccent } from './night-palette.js';
 
 const LOG = '[LoreMaster]';
-const VERSION = '0.14.0'; // keep in sync with manifest.json
+const VERSION = '0.15.0'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 /** Every file of the extension, so a hard refresh can replace all of them in the browser cache. */
 const FILES = ['index.js', 'lib.js', 'store.js', 'ui.js', 'prefs.js', 'ai.js', 'backup.js', 'cache.js', 'editor.js', 'doctor.js', 'organize.js', 'update.js', 'settingsview.js', 'look.js', 'diagnostics.js', 'theme-palette.js', 'night-palette.js', 'style.css', 'manifest.json'];
@@ -575,7 +575,14 @@ function onScanDone(args) {
     if (!args?.state?.next) {
         const caps = settings().caps;
         if (caps && Object.keys(caps).length && map.size) {
-            const drop = overCap([...map.values()], caps);
+            const act = [...map.values()];
+            const stickyKeys = new Set();
+            if (typeof args?.timedEffects?.isEffectActive === 'function') {
+                for (const e of act) {
+                    if (args.timedEffects.isEffectActive('sticky', e)) stickyKeys.add(`${e.world}.${e.uid}`);
+                }
+            }
+            const drop = overCap(act, caps, { countGroupsOnce: true, stickyKeys });
             if (drop.length) {
                 for (const e of drop) map.delete(`${e.world}.${e.uid}`);
                 lastCut = { at: Date.now(), n: drop.length, names: drop.map(e => e.comment || `#${e.uid}`) };

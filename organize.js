@@ -9,7 +9,7 @@
  */
 
 import {
-    entriesOf, isGlossary, splitCategory, entryCategory, CATEGORY_KEY, ORG_FALLBACK,
+    entriesOf, isGlossary, splitCategory, entryCategory, CATEGORY_KEY, ORIG_TITLE_KEY, ORG_FALLBACK,
     organizePlanSystem, organizePlanRequest, parseOrganizePlan, organizeSystem, organizeRequest, parseOrganizeReply,
 } from './lib.js';
 import { ask } from './ai.js';
@@ -302,8 +302,12 @@ async function apply() {
         for (const [uid, r] of take) {
             const e = St.getEntry(uid);
             if (!e) continue;
-            e.comment = finalTitle(e, r);
-            e.extensions = { ...(e.extensions ?? {}), [CATEGORY_KEY]: r.cat };
+            const prevTitle = String(e.comment ?? '').trim();
+            const nextTitle = finalTitle(e, r);
+            e.comment = nextTitle;
+            const ext = { ...(e.extensions ?? {}), [CATEGORY_KEY]: r.cat };
+            if (prevTitle && nextTitle !== prevTitle && !ext[ORIG_TITLE_KEY]) ext[ORIG_TITLE_KEY] = prevTitle;
+            e.extensions = ext;
             applied++;
         }
         await St.touch(true);
