@@ -9,7 +9,7 @@
  */
 
 import {
-    entriesOf, isGlossary, splitCategory, entryCategory, CATEGORY_KEY,
+    entriesOf, isGlossary, splitCategory, entryCategory, CATEGORY_KEY, ORG_FALLBACK,
     organizePlanSystem, organizePlanRequest, parseOrganizePlan, organizeSystem, organizeRequest, parseOrganizeReply,
 } from './lib.js';
 import { ask } from './ai.js';
@@ -210,30 +210,52 @@ async function run() {
             return ask(o);
         }
     };
+    const remappedCats = new Set();
     try {
         if (!O.cats.length) {
             O.total = Math.ceil(all.length / BATCH); O.pending = []; shell.render();
             O.cats = await askAgain({
                 task: 'organize', signal, maxTokens: MAX_TOKENS,
                 system: organizePlanSystem(O.lang), user: organizePlanRequest(all),
-                accept: parseOrganizePlan, onTry: l => { O.label = l; shell.render(); },
+                accept: out => parseOrganizePlan(out, O.lang), onTry: l => { O.label = l; shell.render(); },
             });
             for (let i = 0; i < all.length; i += BATCH) O.pending.push(all.slice(i, i + BATCH).map(e => String(e.uid)));
         }
         shell.render();
+        const fallbackCat = ORG_FALLBACK[O.lang] ?? 'Other';
+        const byUid = new Map(all.map(e => [String(e.uid), e]));
+        const saveReply = got => {
+            for (const c of got.unknownCats) remappedCats.add(c);
+            for (const [uid, r] of got.entries) {
+                const known = O.cats.find(c => c.name.toLowerCase() === r.cat.toLowerCase());
+                if (!known) O.cats.push({ name: r.cat, about: '' });
+                O.rows.set(uid, { cat: known ? known.name : r.cat, name: r.name, take: true });
+            }
+        };
         while (O.pending.length) {
             const ids = O.pending[0];
-            const byUid = new Map(all.map(e => [String(e.uid), e]));
             const batch = ids.map(id => byUid.get(id)).filter(Boolean);
             const got = await askAgain({
                 task: 'organize', signal, maxTokens: MAX_TOKENS,
                 system: organizeSystem(O.lang, O.cats), user: organizeRequest(batch),
-                accept: out => parseOrganizeReply(out, ids), onTry: l => { O.label = l; shell.render(); },
+                accept: out => parseOrganizeReply(out, ids, { allowedCats: O.cats, fallbackCat, origById: byUid }),
+                onTry: l => { O.label = l; shell.render(); },
             });
-            for (const [uid, r] of got) {
-                const known = O.cats.find(c => c.name.toLowerCase() === r.cat.toLowerCase());
-                if (!known) O.cats.push({ name: r.cat, about: '' });
-                O.rows.set(uid, { cat: known ? known.name : r.cat, name: r.name, take: true });
+            saveReply(got);
+            // Run at most one targeted retry for missing IDs so partial batches are recovered without looping
+            if (got.missing.length && !signal.aborted) {
+                const missBatch = got.missing.map(id => byUid.get(id)).filter(Boolean);
+                if (missBatch.length) {
+                    try {
+                        const retryGot = await ask({
+                            task: 'organize', signal, maxTokens: MAX_TOKENS,
+                            system: organizeSystem(O.lang, O.cats), user: organizeRequest(missBatch),
+                            accept: out => parseOrganizeReply(out, got.missing, { allowedCats: O.cats, fallbackCat, origById: byUid }),
+                            onTry: l => { O.label = `${l} · เก็บตก ${missBatch.length} เอนทรี`; shell.render(); },
+                        });
+                        saveReply(retryGot);
+                    } catch { /* keep accepted entries from the main pass */ }
+                }
             }
             O.pending.shift();
             if (UI.open) shell.render();
@@ -242,6 +264,9 @@ async function run() {
         const msg = String(e?.message ?? e);
         O.error = msg === 'หยุดแล้ว' ? '' : `${msg}${/ว่าง|JSON|ตอบมาแค่|ไม่ได้ให้/.test(msg) ? ' · ลองกดเริ่มอีกครั้ง หรือเลือกโมเดลอื่นให้งานนี้ในหน้าตั้งค่า → AI → จัดหมวด' : ''}`;
         if (!O.rows.size) { O.phase = 'idle'; O.cats = []; O.pending = []; O.abort = null; shell.render(); return; }
+    }
+    if (remappedCats.size) {
+        toast.info(`ย้ายหมวดนอกแผน (${[...remappedCats].slice(0, 3).join(', ')}) ไปไว้ใน “${ORG_FALLBACK[O.lang] ?? 'Other'}”`);
     }
     O.phase = 'review'; O.abort = null;
     shell.render();
