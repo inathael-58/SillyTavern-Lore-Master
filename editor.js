@@ -7,6 +7,7 @@ import {
     entryStatus, entryWarnings, entryMatches, keyWarnings, positionShort, positionInfo, POSITION_INFO, ROLE_INFO,
     LOGIC_INFO, TRIGGER_INFO, SORTS, estTokens, categorize, cleanKeys, firingKey, THAI, entriesOf, LONG_TOKENS, isGlossary,
     NAME_SYSTEM, properNames, collectNames, deriveNames, nameRequest, parseNameReply, entrySuggestions, preferThaiKey, LANG_LABEL, vetThaiKey, CONDENSE_SYSTEM, condenseRequest, cleanCondensed,
+    noteRemovedKeys, clearRemovedKeys,
 } from './lib.js';
 import { ask } from './ai.js';
 import { nameCache, rememberNames } from './cache.js';
@@ -878,6 +879,7 @@ function addChips(field, raw) {
         return;
     }
     e[field] = cleanKeys([...(e[field] ?? []), ...add]);
+    if (field === 'key') clearRemovedKeys(e, add);
     if (field === 'keysecondary') e.selective = true;
     St.touch();
     zone(field, chipBox(e, field));
@@ -1003,6 +1005,7 @@ act('click', {
         const e = curEntry();
         if (!e) return;
         e.key = cleanKeys([...(e.key ?? []), el.dataset.k]);
+        clearRemovedKeys(e, [el.dataset.k]);
         St.touch();
         zone('key', chipBox(e, 'key')); zone('thaisug', thaiSugBox(e)); zone('live', liveTest(e));
     },
@@ -1014,6 +1017,7 @@ act('click', {
         const add = [...s.rec.origin, ...s.rec.english, ...s.rec.nick].filter(k => !vetThaiKey(k, e, all, warnCtx()).length);
         const hadThai = (e.key ?? []).some(k => THAI.test(k));
         e.key = cleanKeys([...(e.key ?? []), ...add]);
+        clearRemovedKeys(e, add);
         // no Thai key before: the first origin-language spelling becomes the glossary spelling
         if (!hadThai && add.length) e.key = preferThaiKey(e.key, add[0]);
         St.touch();
@@ -1042,7 +1046,10 @@ act('click', {
         const e = curEntry();
         const f = el.dataset.field;
         if (!e) return;
-        e[f] = (e[f] ?? []).filter((_, i) => i !== Number(el.dataset.i));
+        const idx = Number(el.dataset.i);
+        const removed = f === 'key' ? (e[f] ?? [])[idx] : null;
+        e[f] = (e[f] ?? []).filter((_, i) => i !== idx);
+        if (f === 'key' && removed) noteRemovedKeys(e, [removed]);
         if (f === 'keysecondary' && !e[f].length) e.selective = false;
         St.touch();
         zone(f, chipBox(e, f));

@@ -4,6 +4,7 @@
  */
 
 import * as St from './store.js';
+import { capVsConstants, entriesOf } from './lib.js';
 import { settings, save, DEFAULTS } from './prefs.js';
 import { esc, icon, act, shell, sheet, toast, switchHtml, rangeHtml, paintRange, valboxInput } from './ui.js';
 import { aiSettings, profiles, memoryHubSources, copyFromMemoryHub, ask, lastCall, TASKS, usedToday, sourceLabel } from './ai.js';
@@ -11,6 +12,20 @@ import { nameCache, clearNameCache } from './cache.js';
 import { openLookEditor } from './look.js';
 
 const collator = new Intl.Collator(['th', 'en'], { sensitivity: 'base', numeric: true });
+
+const capEntryCache = new Map(); // book name -> { at, entries } | null
+function capEntriesFor(name) {
+    if (St.cur?.name === name) return entriesOf(St.cur.data);
+    const cached = capEntryCache.get(name);
+    if (cached && Date.now() - cached.at < 15000) return cached.entries;
+    if (cached === null) return null;
+    capEntryCache.set(name, null);
+    St.WIref.loadWorldInfo(name).then(data => {
+        capEntryCache.set(name, { at: Date.now(), entries: data ? entriesOf(data) : [] });
+        shell.render();
+    }).catch(() => { capEntryCache.set(name, { at: Date.now(), entries: [] }); });
+    return cached?.entries ?? null;
+}
 
 export function viewSettings() {
     const s = settings();
@@ -73,15 +88,14 @@ export function viewSettings() {
         <h3 class="lm_h">${icon('fa-shield-halved')} จำกัดเอนทรีต่อเทิร์น</h3>
         <div class="lm_card">
           ${caps.length ? caps.map(([n, c]) => {
-              const st = St.statsFor(n, () => shell.render());
+              const entries = capEntriesFor(n);
               const capNum = Number(c) || 0;
-              const starves = st && !st.error && capNum > 0 && st.constant >= capNum;
-              const kw = st ? Math.max(0, st.on - st.constant) : 0;
+              const check = entries ? capVsConstants(entries, capNum, { excludeGlossary: !!s.glossarySmart }) : null;
               return `
             <div class="lm_caprow"><span class="lm_grow lm_minw0">${esc(n)}</span>
               <input type="number" min="1" max="99" class="lm_input lm_num" data-act="s-cap" data-name="${esc(n)}" value="${c}">
               <button class="lm_icon" data-act="s-capx" data-name="${esc(n)}" aria-label="เลิกจำกัด">${icon('fa-xmark')}</button></div>
-            ${starves ? `<div class="lm_warn">${icon('fa-triangle-exclamation')} เล่มนี้มีเอนทรีติดตลอด ${st.constant} ตัว แต่จำกัดไว้ ${capNum} ตัว เอนทรีคีย์เวิร์ดทั้งหมด (${kw} ตัว) จะถูกตัดทิ้งทุกเทิร์น ควรตั้งมากกว่า ${st.constant} หรือเลิกจำกัด</div>` : ''}`;
+            ${check?.starvesKeywords ? `<div class="lm_warn">${icon('fa-triangle-exclamation')} เล่มนี้มีเอนทรีติดตลอด ${check.constants} สล็อตต่อเทิร์น แต่จำกัดไว้ ${check.cap} ตัว เอนทรีคีย์เวิร์ดทั้งหมด (${check.keywords} ตัว) จะถูกตัดทิ้งทุกเทิร์น ควรตั้งมากกว่า ${check.constants} หรือเลิกจำกัด</div>` : ''}`;
           }).join('')
             : '<div class="lm_dim">ยังไม่มีเล่มที่จำกัด</div>'}
           <button class="lm_btn lm_mt" data-act="s-capadd">${icon('fa-plus')} จำกัดเล่ม…</button>

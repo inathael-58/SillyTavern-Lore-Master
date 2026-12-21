@@ -9,7 +9,7 @@
  */
 
 import {
-    readLorebook, matchEntries, planUpdate, applyUpdate, textDiff, estTokens, entriesOf, FORMAT_LABEL,
+    readLorebook, matchEntries, planUpdate, applyUpdate, textDiff, estTokens, entriesOf, FORMAT_LABEL, THAI,
 } from './lib.js';
 import { parseFile } from './doctor.js';
 import { backupPut, backupList } from './backup.js';
@@ -257,7 +257,11 @@ async function apply() {
             backup = false;
             if (!await confirmBox({ title: 'สำรองไม่สำเร็จ', text: `${esc(e?.message ?? e)}<br>บันทึกต่อโดยไม่มีสำรองไหม`, ok: 'บันทึกต่อ', danger: true })) { U.phase = 'review'; shell.render(); return; }
         }
-        const thaiChanged = take.some(r => r.kind === 'changed' && r.changes?.thaiKeyChanged);
+        const hasThaiKey = e => (e?.key ?? []).some(k => THAI.test(k));
+        const thaiChanged = take.some(r =>
+            (r.kind === 'changed' && r.changes?.thaiKeyChanged)
+            || (r.kind === 'new' && hasThaiKey(r.next))
+            || (r.kind === 'gone' && hasThaiKey(r.old)));
         const { world, counts } = applyUpdate(book.data, U.rows, St.template());
         book.data = world;
         await St.touch(true);

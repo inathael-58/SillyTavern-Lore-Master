@@ -10,6 +10,7 @@ import {
     keyScanner, trimToLimits, wouldFire, cardFromPng, keyPlan, expectedLoad, turnSlots, delayed,
     LAUNCH_DEFAULT, normLaunchLook, normTopLook, normMenuLook, cleanImage, cleanEmoji,
     ENTRY_DEFAULTS, GLOSSARY_FLAG, GLOSSARY_TITLE, matchEntries, updatedEntry, entryChanges, planUpdate, applyUpdate, textDiff,
+    REMOVED_KEYS_KEY, noteRemovedKeys, clearRemovedKeys, sameValue,
 } from '../lib.js';
 
 /** A JanitorAI export entry, with the fields their files carry. */
@@ -1040,4 +1041,108 @@ test('glossary preserves custom settings on refresh, separates sub-topics, and m
     assert.deepEqual(pickGlossary([{ en: 'Ka', th: 'กา' }], { text: 'การบ้าน' }), [], 'does not match กา inside การบ้าน');
     assert.deepEqual(pickGlossary([{ en: 'Dana', th: 'ดาน่า' }], { text: 'ดาน่ายิ้ม' }).map(l => l.en), ['Dana']);
 });
+
+test('mergeBooks -> toWorld preserves sparse UIDs (10, 20), displayIndex, and originalData.entries', () => {
+    const baseWorld = {
+        name: 'SparseBook',
+        originalData: { entries: [{ id: 10, name: 'Ten' }, { id: 20, name: 'Twenty' }, { id: 30, name: 'Gone' }] },
+        entries: {
+            10: stEntry(10, 'Ten', ['ten'], 'body 10', { displayIndex: 4 }),
+            20: stEntry(20, 'Twenty', ['twenty'], 'body 20', { displayIndex: 9 }),
+            30: stEntry(30, 'Gone', ['gone'], 'body 30', { displayIndex: 12 }),
+        },
+    };
+    const merged = mergeBooks([{ name: 'SparseBook', entries: [baseWorld.entries[10], baseWorld.entries[20]] }]);
+    assert.equal(merged[0].uid, 0, 'mergeBooks reindexes uid for working copy');
+    assert.equal(merged[0]._origUid, 10);
+    assert.equal(merged[0]._origDisplayIndex, 4);
+    assert.equal(merged[1]._origUid, 20);
+    assert.equal(merged[1]._origDisplayIndex, 9);
+
+    const out = toWorld(merged, { baseWorld, preserveUids: true });
+    assert.deepEqual(Object.keys(out.entries).map(Number).sort((a, b) => a - b), [10, 20]);
+    assert.equal(out.entries[10].displayIndex, 4);
+    assert.equal(out.entries[20].displayIndex, 9);
+    assert.deepEqual(out.originalData.entries.map(x => x.id), [10, 20]);
+});
+
+test('applyChanges(removeKey) writes lore_master_removed_keys, clearRemovedKeys clears it, and updatedEntry preserves it', () => {
+    const es = [stEntry(1, 'Hero', ['Hero', 'junk'], 'old body')];
+    const cleaned = applyChanges(es, [{ op: 'removeKey', uid: 1, key: 'junk' }]);
+    assert.deepEqual(cleaned[0].key, ['Hero']);
+    assert.deepEqual(cleaned[0].extensions?.[REMOVED_KEYS_KEY], ['junk']);
+
+    const incoming = stEntry(0, 'Hero', ['Hero', 'junk', 'NewAlias'], 'new body');
+    const updated = updatedEntry(cleaned[0], incoming, { keepKeys: true, keepSettings: false });
+    assert.ok(!updated.key.includes('junk'), 'removed key is not resurrected');
+    assert.ok(updated.key.includes('NewAlias'));
+    assert.deepEqual(updated.extensions?.[REMOVED_KEYS_KEY], ['junk'], 'preserved even when keepSettings is false');
+
+    // Re-adding manually clears from removed list
+    clearRemovedKeys(updated, ['JUNK']);
+    assert.equal(updated.extensions?.[REMOVED_KEYS_KEY], undefined);
+    noteRemovedKeys(updated, ['foo', 'FOO']);
+    assert.deepEqual(updated.extensions?.[REMOVED_KEYS_KEY], ['foo']);
+});
+
+test('applyTranslation keeps valid lowercase English nouns while filtering bad/warn keys', () => {
+    const e = { uid: 1, comment: '카페', key: ['카페'], content: 'text' };
+    const out = applyTranslation(e, {
+        comment: 'Cafe',
+        key: ['barista', 'espresso', 'cafe', '{{char}}', '123', 'ab'],
+        keysecondary: [],
+        content: 'Barista making espresso at the cafe.',
+    });
+    assert.deepEqual(out.key, ['barista', 'espresso']);
+});
+
+test('capVsConstants counts inclusion groups once via turnSlots and supports excludeGlossary', () => {
+    const es = [
+        ...Array.from({ length: 50 }, (_, i) => stEntry(i, `Quote ${i}`, [], 'q', { constant: true, group: 'quotes' })),
+        stEntry(60, 'World', [], 'w', { constant: true }),
+        stEntry(61, GLOSSARY_TITLE, [], 'g', { constant: true, extensions: { [GLOSSARY_FLAG]: true } }),
+        stEntry(62, 'NPC', ['npc'], 'n', { constant: false }),
+    ];
+    // 1 group slot + 1 solo constant + 1 glossary = 3 constant slots
+    assert.deepEqual(capVsConstants(es, 3), { cap: 3, constants: 3, keywords: 1, starvesKeywords: true });
+    assert.deepEqual(capVsConstants(es, 3, { excludeGlossary: true }), { cap: 3, constants: 2, keywords: 1, starvesKeywords: false });
+});
+
+test('matchEntries does not pair distinct bracket categories even in ambiguous duplicate groups', () => {
+    const old = [
+        stEntry(0, '[NPC] Cody', ['npc1'], 'npc 1'),
+        stEntry(1, '[NPC] Cody', ['npc2'], 'npc 2'),
+    ];
+    const next = [
+        stEntry(0, '[Location] Cody', ['loc1'], 'loc 1'),
+        stEntry(1, '[Location] Cody', ['loc2'], 'loc 2'),
+    ];
+    const m = matchEntries(old, next);
+    assert.equal(m.pairs.length, 0);
+});
+
+test('diagnose dupes checks order/disable/group/probability and recursion traces multi-hop delayUntilRecursion ancestors', () => {
+    const dupes = [
+        { ...stEntry(0, 'Town Square', ['square'], 'Short.', { order: 100, probability: 100 }), _src: 'BookA' },
+        { ...stEntry(1, 'Town Square', ['square'], 'Longer square text.', { order: 250, probability: 50 }), _src: 'BookB' },
+    ];
+    const dupIssue = diagnose(dupes, {}).find(i => i.id === 'dupes');
+    assert.equal(dupIssue.changes.length, 1);
+    assert.equal(dupIssue.changes[0].checked, false, 'different order/probability is not auto-ticked');
+
+    // Multi-hop chain: A -> B -> C (delayUntilRecursion)
+    const chain = [
+        stEntry(0, 'A', ['AlphaKey'], 'Mentions BetaKey here.'),
+        stEntry(1, 'B', ['BetaKey'], 'Mentions GammaKey here.'),
+        stEntry(2, 'C', ['GammaKey'], 'Delayed secret.', { delayUntilRecursion: 1 }),
+    ];
+    const recIssue = diagnose(chain, { recursive: true }).find(i => i.id === 'recursion');
+    assert.equal(recIssue.changes.length, 1);
+    assert.equal(recIssue.changes[0].checked, false, 'both A and B are multi-hop ancestors of C and stay unticked');
+    assert.deepEqual([...recIssue.changes[0].uids].sort((a, b) => a - b), [0, 1]);
+
+    // Canonical sameValue is key-order-insensitive
+    assert.equal(sameValue({ b: 2, a: { y: 1, x: 2 } }, { a: { x: 2, y: 1 }, b: 2 }), true);
+});
+
 
