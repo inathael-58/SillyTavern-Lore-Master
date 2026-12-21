@@ -1,15 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    detectFormat, readLorebook, mergeBooks, toWorld, cleanKeys, titleParts, splitCategory, categorize, CATEGORY_KEY, ORG_FALLBACK, organizePlanRequest, parseOrganizePlan, organizeSystem, parseOrganizeReply, organizeRequest, keyMatches, firingKey,
-    simulate, diagnose, applyChanges, overCap, capVsConstants, estTokens, LOGIC, POSITION,
+    detectFormat, readLorebook, mergeBooks, toWorld, cleanKeys, titleParts, splitCategory, categorize, CATEGORY_KEY, ORIG_TITLE_KEY, ORG_FALLBACK, organizePlanRequest, parseOrganizePlan, organizeSystem, parseOrganizeReply, organizeRequest, keyMatches, firingKey,
+    simulate, diagnose, applyChanges, overCap, capVsConstants, estTokens, LOGIC, POSITION, GENERIC_WORDS, AMBIGUOUS_NAME_WORDS, findDeadLogicIssues,
     entryStatus, entriesOf, freeUid, newEntry, keyWarnings, entryWarnings, entryMatches, positionShort, bookStats, SORTS,
-    parseJsonLoose, normalizeThaiText, properNames, collectNames, deriveNames, nameRequest, parseNameReply, entrySuggestions, preferThaiKey, vetThaiKey, glossaryLines, glossaryContent, parseGlossary, upsertGlossaryList,
+    parseJsonLoose, normalizeThaiText, properNames, collectNames, deriveNames, nameRequest, parseNameReply, entrySuggestions, preferThaiKey, vetThaiKey, toNegativeLookaheadKey, glossaryLines, glossaryContent, parseGlossary, upsertGlossaryList,
     isGlossary, pickGlossary, CONDENSE_PROMPTS, detectCondenseKind, condenseRequest, condenseBudget, validateCondensed, cleanCondensed, LONG_TOKENS,
     textLanguage, entryLanguage, wantsTranslation, orderForTranslation, translateRequest, translateBudget, parseTranslation, applyTranslation, namesFor,
     keyScanner, trimToLimits, wouldFire, cardFromPng, keyPlan, expectedLoad, turnSlots, delayed,
     LAUNCH_DEFAULT, normLaunchLook, normTopLook, normMenuLook, cleanImage, cleanEmoji,
-    ENTRY_DEFAULTS, GLOSSARY_FLAG, GLOSSARY_TITLE, matchEntries, updatedEntry, entryChanges, planUpdate, applyUpdate, textDiff,
+    ENTRY_DEFAULTS, GLOSSARY_FLAG, GLOSSARY_TITLE, matchEntries, updatedEntry, entryChanges, planUpdate, applyUpdate, previewUpdateTriggers, textDiff,
     REMOVED_KEYS_KEY, noteRemovedKeys, clearRemovedKeys, sameValue,
 } from '../lib.js';
 
@@ -174,7 +174,7 @@ test('applyChanges carries out fixes and merges duplicates', () => {
     assert.ok(!fixed.find(e => e.comment === 'Cody Dawson').key.includes('Cody'));
     assert.deepEqual(all.find(e => e.comment === 'Cody Dawson').key, ['Cody Dawson', 'Cody', 'campus'], 'input is not changed');
     // after fixing, the same text triggers fewer entries
-    const text = 'Cody walks across campus to the park with Eli Mercer.';
+    const text = 'Cody walks across campus to the arena with Eli Mercer.';
     const o = { recursive: true, wholeWords: true, names: { char: 'Cody Dawson' } };
     assert.ok(simulate(fixed, text, o).hits.length < simulate(all, text, o).hits.length);
 });
@@ -232,7 +232,10 @@ test('fixing settles: a second pass suggests nothing new that is ticked', () => 
     assert.equal(first.find(i => i.id === 'dupes').changes.length, 1, 'only one entry per title and book is merged');
     all = applyChanges(all, first.flatMap(i => i.changes.filter(c => c.checked)));
     const second = diagnose(all, {});
-    assert.equal(second.flatMap(i => i.changes.filter(c => c.checked)).length, 0);
+    assert.equal(second.find(i => i.id === 'dupes'), undefined, 'no second dupe merge is suggested');
+    // Applying any newly surfaced selfrec from the merge header settles completely
+    all = applyChanges(all, second.flatMap(i => i.changes.filter(c => c.checked)));
+    assert.equal(diagnose(all, {}).flatMap(i => i.changes.filter(c => c.checked)).length, 0);
     assert.ok(all.some(e => e.comment === 'Marc Ellis — Typical Production'), 'the stats entry stays its own entry');
 });
 
@@ -269,10 +272,11 @@ test('keyWarnings: names, numbers, short, common, Thai dictionary words, bad reg
     assert.deepEqual(lv('{{user}}'), ['bad']);
     assert.deepEqual(lv('#11'), ['warn']);
     assert.deepEqual(lv('Al'), ['warn']);
-    assert.deepEqual(lv('Park'), ['warn']);
+    assert.deepEqual(lv('Coach'), ['warn']);
+    assert.deepEqual(lv('Park'), ['info']);
     assert.deepEqual(lv('ยา'), ['warn']);
     assert.deepEqual(lv('โนเอล'), []);
-    assert.deepEqual(lv('forklift'), ['warn']);
+    assert.deepEqual(lv('library'), ['warn']);
     assert.deepEqual(lv('zebrafish'), ['info']);
     assert.deepEqual(lv('Garrick Voss'), []);
     assert.deepEqual(lv('/(unclosed/'), ['bad']);
@@ -283,7 +287,7 @@ test('entryWarnings counts what matters for the list badge', () => {
     assert.deepEqual(entryWarnings({ key: [], content: 'x' }), ['ไม่มีคีย์ ไม่มีวันติด']);
     assert.equal(entryWarnings({ key: [], constant: true, content: 'x' }).length, 0);
     assert.equal(entryWarnings({ key: ['zebrafish'], content: 'x' }).length, 0, 'info-level key notes are not counted');
-    assert.equal(entryWarnings({ key: ['Park'], content: '' }).length, 2);
+    assert.equal(entryWarnings({ key: ['Coach'], content: '' }).length, 2);
 });
 
 test('entryMatches searches title, keys and content with every word', () => {
@@ -1262,6 +1266,124 @@ test('parseOrganizePlan and parseOrganizeReply enforce fixed categories, prefix 
     assert.deepEqual(res.missing, ['3']);
     assert.deepEqual(res.unknownCats, ['InventedCat']);
 });
+
+test('two-tier GENERIC_WORDS / AMBIGUOUS_NAME_WORDS, DF lowercase check, and properNames ALL-CAPS/title rules', () => {
+    assert.ok(GENERIC_WORDS.has('coach') && !AMBIGUOUS_NAME_WORDS.has('coach'));
+    assert.ok(AMBIGUOUS_NAME_WORDS.has('mark') && !GENERIC_WORDS.has('mark'));
+    assert.equal(keyWarnings('coach')[0]?.level, 'warn');
+    assert.equal(keyWarnings('mark')[0]?.level, 'info');
+
+    // properNames allows ALL-CAPS names with vowels (WELD, SORA, KAI) and title-matching common words, but skips KNOWN_ACRONYMS
+    assert.deepEqual(properNames({ comment: 'SORA', key: ['SORA', 'KAI', 'FBI', 'NPC'] }), ['SORA', 'KAI']);
+    assert.deepEqual(properNames({ comment: 'Rose', key: ['Rose', 'Coach'] }), ['Rose']);
+
+    // diagnose generic does not auto-tick AMBIGUOUS_NAME_WORDS or rare lowercase romaji keys
+    const entries = [
+        stEntry(0, 'Mark', ['Mark', 'Mark Vance', 'gojo'], 'A quiet swordsman.'),
+        stEntry(1, 'Alpha', ['Alpha'], 'Mentions nothing.'),
+        stEntry(2, 'Beta', ['Beta'], 'Mentions nothing.'),
+        stEntry(3, 'Gamma', ['Gamma'], 'Mentions nothing.'),
+    ];
+    const gen = diagnose(entries, {}).find(i => i.id === 'generic');
+    const markChange = gen?.changes.find(c => c.key === 'Mark');
+    assert.ok(markChange && markChange.checked === false, 'ambiguous name word is not auto-ticked');
+    assert.equal(gen?.changes.some(c => c.key === 'gojo'), false, 'rare lowercase romaji key is not flagged');
+});
+
+test('diagnose unicode, thaiSpelling, vetThaiKey content hit, and toNegativeLookaheadKey', () => {
+    const entries = [
+        stEntry(0, 'A', ['เเ\u200Bมรี่', 'โคดี้'], 'เนื้อหาของแมรี่'),
+        stEntry(1, 'B', ['โคดี'], 'เขาพยายามอย่างหนักทุกวัน'),
+    ];
+    const issues = diagnose(entries, {});
+    const uni = issues.find(i => i.id === 'unicode');
+    assert.ok(uni && uni.kind === 'safe' && uni.changes[0].checked === true);
+    assert.deepEqual(uni.changes[0].value, ['แมรี่', 'โคดี้']);
+
+    const sp = issues.find(i => i.id === 'thaiSpelling');
+    assert.ok(sp && sp.severity === 'low' && sp.examples.some(x => x.includes('โคดี้') && x.includes('โคดี')));
+
+    const vet = vetThaiKey('ยา', entries[0], entries);
+    assert.ok(vet.some(w => w.text.includes('พยายาม')), 'vetThaiKey reports concrete Thai content hit');
+
+    const la = toNegativeLookaheadKey('มาร์ค', ['มาร์คัส', 'มาร์คิน', 'บิสมาร์ค']);
+    assert.equal(la.pattern, '/มาร์ค(?!ัส|ิน)/');
+    assert.equal(la.hasMidCollision, true);
+    assert.ok(keyMatches('เรียกมาร์คมา', la.pattern));
+    assert.ok(!keyMatches('เรียกมาร์คัสมา', la.pattern));
+});
+
+test('diagnose selfrec, findDeadLogicIssues, Key-Jaccard dupes, and recursion hubs', () => {
+    const entries = [
+        stEntry(0, 'Self', ['Zelda'], 'Zelda lives in Hyrule.'),
+        { ...stEntry(1, 'Coach Ray', ['Ray', 'Hale', 'Bears'], 'Short.'), _src: 'BookA' },
+        { ...stEntry(2, 'Raymond Hale', ['Ray', 'Hale', 'Bears', 'Coach'], 'Longer profile of Raymond Hale.'), _src: 'BookB' },
+    ];
+    const issues = diagnose(entries, { recursive: true });
+    const selfrec = issues.find(i => i.id === 'selfrec');
+    assert.ok(selfrec && selfrec.severity === 'high' && selfrec.changes[0].field === 'preventRecursion');
+
+    const dupes = issues.find(i => i.id === 'dupes');
+    assert.ok(dupes && dupes.changes.some(c => c.uid === 1 && c.into === 2 && c.checked === false), 'Key-Jaccard cross-book dupe flagged unchecked');
+
+    // findDeadLogicIssues covers all 6 categories
+    const deadEntries = [
+        stEntry(10, 'DelayExcl', ['k1'], 'c', { delayUntilRecursion: 1, excludeRecursion: true }),
+        stEntry(11, 'DelayHigh', ['k2'], 'c', { delayUntilRecursion: 5 }),
+        stEntry(12, 'ZeroProb', ['k3'], 'c', { probability: 0, useProbability: true }),
+        stEntry(13, 'NoOutlet', ['k4'], 'c', { position: POSITION.outlet, outletName: '' }),
+        stEntry(14, 'NotOverlap', ['Sword'], 'c', { selective: true, selectiveLogic: LOGIC.NOT_ANY, keysecondary: ['sword'] }),
+        stEntry(15, 'AndMixed', ['k5'], 'c', { selective: true, selectiveLogic: LOGIC.AND_ALL, keysecondary: ['김민준', 'barista'] }),
+        stEntry(16, 'SoloGrp', ['k6'], 'c', { group: 'solo' }),
+        stEntry(17, 'Mix1', ['k7'], 'c', { group: 'mix', constant: true, groupOverride: true, order: 100 }),
+        stEntry(18, 'Mix2', ['k8'], 'c', { group: 'mix', constant: false, groupOverride: true, order: 100 }),
+    ];
+    const codes = new Set(findDeadLogicIssues(deadEntries, { maxRecursionSteps: 3 }).map(d => d.code));
+    for (const c of ['delay_exclude_recursion', 'delay_exceeds_max_steps', 'zero_probability', 'empty_outlet', 'selective_conflict', 'solo_group', 'mixed_group', 'override_tie']) {
+        assert.ok(codes.has(c), `missing deadlogic code ${c}`);
+    }
+});
+
+test('ORIG_TITLE_KEY survives updatedEntry, matches in matchEntries, and previewUpdateTriggers summarizes delta', () => {
+    const oldEntry = stEntry(0, 'Northpoint Bears', ['Bears'], 'Old text.', { extensions: { [ORIG_TITLE_KEY]: '[OldBook] Northpoint Bears v1' } });
+    const nextEntry = stEntry(0, '[OldBook] Northpoint Bears v1', ['Bears', 'Northpoint'], 'Updated longer text about Northpoint Bears.');
+    const m = matchEntries([oldEntry], [nextEntry]);
+    assert.equal(m.pairs.length, 1);
+    assert.equal(m.pairs[0].by, 'origTitle');
+
+    const upd = updatedEntry(oldEntry, nextEntry, { keepSettings: false });
+    assert.equal(upd.extensions[ORIG_TITLE_KEY], '[OldBook] Northpoint Bears v1', 'ORIG_TITLE_KEY preserved when keepSettings=false');
+
+    const oldWorld = { entries: { 0: oldEntry } };
+    const rows = planUpdate(m);
+    const pv = previewUpdateTriggers(oldWorld, rows, 'We met the Bears today.');
+    assert.equal(pv.beforeCount, 1);
+    assert.equal(pv.afterCount, 1);
+    assert.ok(pv.tokenDelta > 0);
+});
+
+test('overCap protects stickyKeys and counts inclusion groups once per book', () => {
+    const e1 = { world: 'B', uid: 1, constant: false, group: 'mood' };
+    const e2 = { world: 'B', uid: 2, constant: false, group: 'mood' };
+    const e3 = { world: 'B', uid: 3, constant: false, group: '' };
+    const e4 = { world: 'B', uid: 4, constant: false, group: '' };
+    // With countGroupsOnce=true: {mood} + e3 + e4 = 3 slots; cap=2 drops e4 only (unless e4 is sticky)
+    assert.deepEqual(overCap([e1, e2, e3, e4], { B: 2 }, { countGroupsOnce: true }).map(e => e.uid), [4]);
+    // Sticky e4 is protected, so e3 is dropped instead
+    assert.deepEqual(overCap([e1, e2, e3, e4], { B: 2 }, { countGroupsOnce: true, stickyKeys: new Set(['B.4']) }).map(e => e.uid), [3]);
+});
+
+test('keyScanner Aho-Corasick matches overlapping keys, regex keys, macros, and Thai text', () => {
+    const a = stEntry(0, 'Ken', ['ken'], 'a');
+    const b = stEntry(1, 'Ken Kaneki', ['ken kaneki'], 'b');
+    const c = stEntry(2, 'Thai', ['มาร์ค', 'มาร์คัส'], 'c');
+    const d = stEntry(3, 'Regex', ['/dragon\\s+king/i'], 'd');
+    const e = stEntry(4, 'Macro', ['{{user}}'], 'e');
+    const scan = keyScanner([a, b, c, d, e], { user: 'Kitima' });
+    const hits = scan('Ken Kaneki met Kitima and มาร์คัส');
+    assert.ok(hits.has(a) && hits.has(b) && hits.has(c) && hits.has(d) && hits.has(e));
+});
+
 
 
 

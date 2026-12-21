@@ -9,7 +9,7 @@
  */
 
 import {
-    readLorebook, matchEntries, planUpdate, applyUpdate, textDiff, estTokens, entriesOf, FORMAT_LABEL, THAI,
+    readLorebook, matchEntries, planUpdate, applyUpdate, previewUpdateTriggers, textDiff, estTokens, entriesOf, FORMAT_LABEL, THAI,
 } from './lib.js';
 import { parseFile } from './doctor.js';
 import { backupPut, backupList } from './backup.js';
@@ -75,7 +75,13 @@ const GROUPS = [
     ['same', 'fa-equals', 'เหมือนเดิม', ''],
 ];
 const nameOf = e => String(e?.comment ?? '').trim() || (e?.key ?? [])[0] || '(ไม่มีชื่อ)';
-const BY = { bare: 'จับคู่จากชื่อ (ไม่นับชื่อเล่มในวงเล็บ)', content: 'จับคู่จากเนื้อหาที่เหมือนกัน (ชื่อต่างกัน)', keys: 'จับคู่จากคีย์ (ชื่อต่างกัน)' };
+const BY = { origTitle: 'จับคู่จากชื่อเดิมก่อนจัดหมวด', bare: 'จับคู่จากชื่อ (ไม่นับชื่อเล่มในวงเล็บ)', content: 'จับคู่จากเนื้อหาที่เหมือนกัน (ชื่อต่างกัน)', keys: 'จับคู่จากคีย์ (ชื่อต่างกัน)' };
+
+function recentSampleText() {
+    const chat = St.ctx().chat;
+    if (!Array.isArray(chat) || !chat.length) return '';
+    return chat.slice(-6).map(m => String(m?.mes ?? '')).filter(Boolean).join('\n');
+}
 
 export function viewUpdate(v) {
     const loading = { title: 'อัปเดตจากไฟล์', sub: 'กำลังโหลด…', body: '<div class="lm_empty"><span class="lm_spin"></span></div>' };
@@ -97,6 +103,19 @@ function reviewView() {
     const n = Object.fromEntries(GROUPS.map(([k]) => [k, by(k).length]));
     const take = U.rows.filter(r => r.take && r.kind !== 'same');
     const nothing = !n.changed && !n.new && !n.gone;
+    const sample = !nothing && U.data ? recentSampleText() : '';
+    let previewHtml = '';
+    if (sample) {
+        try {
+            const ctx = St.ctx();
+            const pv = previewUpdateTriggers(U.data, U.rows, sample, {
+                recursive: St.WIref?.world_info_recursive !== false,
+                names: { char: ctx.name2 ?? '', user: ctx.name1 ?? '' },
+            });
+            const sign = pv.tokenDelta > 0 ? '+' : '';
+            previewHtml = `<div class="lm_hint">${icon('fa-bolt')} จำลองกับแชทล่าสุด: ติด ${pv.beforeCount} → <b>${pv.afterCount}</b> เอนทรี · โทเคน ≈${fmt(pv.beforeTokens)} → <b>≈${fmt(pv.afterTokens)}</b> (${sign}${fmt(pv.tokenDelta)})${pv.addedHits.length ? ` · เพิ่ม: ${pv.addedHits.slice(0, 3).map(esc).join(', ')}` : ''}${pv.droppedHits.length ? ` · หาย: ${pv.droppedHits.slice(0, 3).map(esc).join(', ')}` : ''}</div>`;
+        } catch { /* ignore preview errors */ }
+    }
     return `
       <div class="lm_card">
         <div class="lm_stats">
@@ -106,6 +125,7 @@ function reviewView() {
           <div><b>${n.same}</b><span>เหมือนเดิม</span></div>
         </div>
         <div class="lm_hint">ไฟล์ ${esc(FORMAT_LABEL[U.format] ?? U.format)} · ${fmt(U.entries.length)} เอนทรี · จับคู่กับเล่มเดิมจากชื่อเอนทรี ชื่อเอนทรีในเล่มไม่เปลี่ยน</div>
+        ${previewHtml}
         ${nothing ? `<div class="lm_ok">${icon('fa-circle-check')} ${n.same ? 'ไฟล์นี้ไม่มีอะไรต่างจากเล่มเดิม' : 'ไม่มีอะไรให้อัปเดต'}</div>` : ''}
       </div>
       <div class="lm_card lm_settings">
