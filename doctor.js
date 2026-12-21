@@ -4,7 +4,7 @@
  */
 
 import {
-    readLorebook, detectFormat, mergeBooks, diagnose, applyChanges, simulate, summarize, toWorld,
+    readLorebook, detectFormat, mergeBooks, diagnose, applyChanges, simulate, summarize, toWorld, capVsConstants,
     estTokens, FORMAT_LABEL, POSITION, cardFromPng, LONG_TOKENS, THAI, cleanKeys, isGlossary, upsertGlossaryList, glossaryLines,
     keyPlan, NAME_SYSTEM, collectNames, deriveNames, nameRequest, parseNameReply, entrySuggestions, preferThaiKey, LANG_LABEL, vetThaiKey, CONDENSE_SYSTEM, condenseRequest, cleanCondensed,
     entryLanguage, wantsTranslation, TRANSLATE_SYSTEM, translateRequest, translateBudget, parseTranslation, applyTranslation,
@@ -30,8 +30,8 @@ const S = {
     expanded: new Set(),
     picker: false, pickerQuery: '',
     simText: '', simRecursive: null,
-    saveName: '', saveMode: 'new', prefixSource: true, linkChar: true, unlinkOld: true,
-    capOn: true, capN: 10,
+    saveName: '', saveMode: 'new', prefixSource: true, linkChar: false, unlinkOld: true,
+    capOn: false, capN: 10,
     saved: null, busy: false,
     // AI tools
     job: null,              // { kind, done, total, label, abort: AbortController, errors: [] }
@@ -53,8 +53,16 @@ let nextSourceId = 1;
 
 function scanOpts() {
     const c = St.ctx();
+    let bookBelongsToChar = true;
+    const single = S.sources.length === 1 && S.sources[0].book ? S.sources[0].book : null;
+    if (single) {
+        const cb = St.charBooks();
+        const isGlobal = St.globalBooks().includes(single);
+        bookBelongsToChar = !isGlobal && (cb.primary === single || cb.extra.includes(single));
+    }
     return {
         names: { char: c.name2 ?? '', user: c.name1 ?? '' },
+        bookBelongsToChar,
         recursive: S.simRecursive ?? !!W.world_info_recursive,
         wholeWords: !!W.world_info_match_whole_words,
         caseSensitive: !!W.world_info_case_sensitive,
@@ -80,8 +88,22 @@ function resetAi() {
 function suggestName() {
     const cc = St.currentChar();
     const stBooks = S.sources.filter(s => s.book);
-    if (S.sources.length === 1 && stBooks.length === 1) { S.saveName = stBooks[0].book; S.saveMode = 'overwrite'; return; }
+    if (S.sources.length === 1 && stBooks.length === 1) {
+        const name = stBooks[0].book;
+        S.saveName = name;
+        S.saveMode = 'overwrite';
+        // Only default to linking as primary if already this character's primary book (never steal Global or other cards' books)
+        const books = St.charBooks(cc);
+        S.linkChar = !!cc && books.primary === name;
+        const existingCap = settings().caps?.[name];
+        S.capOn = !!(existingCap && existingCap > 0);
+        S.capN = existingCap || settings().defaultCap || 10;
+        return;
+    }
     S.saveMode = 'new';
+    S.linkChar = !!cc;
+    S.capOn = false;
+    S.capN = settings().defaultCap || 10;
     const base = S.sources.length > 1 && cc ? cc.ch.name : (S.sources[0]?.name ?? 'Lorebook');
     S.saveName = St.freeName(`${base} (Lore Master)`);
 }
@@ -816,10 +838,15 @@ function applyThai() {
 function applyCondense() {
     pushHistory();
     S.work = structuredClone(S.work);
+    const book = singleBook();
     let n = 0;
     for (const e of S.work) {
         const r = S.condensed.get(e.uid);
-        if (r?.on) { e.content = r.text; n++; }
+        if (r?.on) {
+            if (book) backupPut(`entry:${book}#${e.uid}`, { comment: e.comment, content: e.content }).catch(() => {});
+            e.content = r.text;
+            n++;
+        }
     }
     S.applied.push(`ย่อเนื้อหา — ${n} เอนทรี`);
     S.condensed = null;
@@ -923,12 +950,25 @@ function viewSave() {
         ${oldPrimaryLost ? `<div class="lm_warn">${icon('fa-circle-info')} เล่มหลักเดิม “${esc(books.primary)}” จะย้ายไปเป็นเล่มเสริมของการ์ด ไม่หายไปไหน</div>` : ''}
         ${S.linkChar && linkedSources.length ? `<label class="lm_checkrow"><input type="checkbox" data-act="d-unlink" ${S.unlinkOld ? 'checked' : ''}><span>ถอดเล่มที่รวมแล้วออกจากการ์ด: ${linkedSources.map(esc).join(', ')}<br><small>ไม่งั้นเนื้อหาเดียวกันจะติดซ้ำ 2 ที่ (ตัวไฟล์เล่มไม่ถูกลบ)</small></span></label>` : ''}` : ''}
       <label class="lm_checkrow"><input type="checkbox" data-act="d-capon" ${S.capOn ? 'checked' : ''}><span>จำกัดไม่เกิน <input type="number" min="1" max="99" class="lm_input lm_num" value="${S.capN}" data-act="d-capn"> เอนทรีต่อเทิร์นจากเล่มนี้<br><small>กันระเบิด ถ้าติดเกินจะตัดตัวที่สำคัญน้อยสุด (order ต่ำ / ติดจากลูกโซ่) ทิ้งก่อน ทำงานเฉพาะเครื่องที่ลง Lore Master</small></span></label>
+      ${(() => {
+          if (!S.capOn) return '';
+          const ccCap = capVsConstants(S.work, S.capN);
+          return ccCap.starvesKeywords ? `<div class="lm_warn">${icon('fa-triangle-exclamation')} เล่มนี้มีเอนทรีติดตลอด (constant) ${ccCap.constants} ตัว แต่ตั้งจำกัดไว้ ${ccCap.cap} ตัว เอนทรีคีย์เวิร์ดทั้งหมด (${ccCap.keywords} ตัว) จะถูกตัดทิ้งทุกเทิร์น ควรตั้งมากกว่า ${ccCap.constants} หรือปิดการจำกัด</div>` : '';
+      })()}
     </div>
     <button class="lm_btn lm_primary lm_big" data-act="d-save" ${S.busy ? 'disabled' : ''}>${icon('fa-floppy-disk')} ${S.busy ? 'กำลังบันทึก…' : 'บันทึก'}</button>
     <div class="lm_row lm_centerrow"><button class="lm_btn" data-act="d-download">${icon('fa-download')} ดาวน์โหลด .json แทน</button></div>`;
 }
 
-const worldData = () => toWorld(S.work, { prefixSource: S.sources.length > 1 && S.prefixSource, template: St.template() });
+const worldData = () => {
+    const singleOverwrite = S.saveMode === 'overwrite' && S.sources.length === 1 && S.sources[0].book;
+    return toWorld(S.work, {
+        prefixSource: S.sources.length > 1 && S.prefixSource,
+        template: St.template(),
+        baseWorld: singleOverwrite ? S.sources[0].raw : null,
+        preserveUids: !!singleOverwrite,
+    });
+};
 
 async function doSave() {
     const cc = St.currentChar();
@@ -938,12 +978,20 @@ async function doSave() {
     if (!name) { toast.warning('ตั้งชื่อเล่มก่อน'); return; }
     S.busy = true; shell.render();
     try {
+        if (St.cur?.name === name && St.cur.dirty) await St.flush();
+        if (S.saveMode === 'overwrite' && single && await changedSince(S.sources[0])) {
+            S.notice = { kind: 'stale', book: single };
+            toast.warning(`เล่ม “${single}” ถูกแก้จากที่อื่นหลังจากเปิดหน้านี้ ยังไม่เขียนทับ — กดโหลดใหม่หรือบันทึกเป็นเล่มใหม่แทน`, 'Lore Master', { timeOut: 9000 });
+            return;
+        }
         let backup = false;
         if (St.bookNames().includes(name)) {
             try { await backupPut(name, await W.loadWorldInfo(name)); backup = true; } catch (e) { console.warn(LOG, 'backup failed', e); }
         }
-        await W.saveWorldInfo(name, worldData(), true);
+        const savedData = worldData();
+        await W.saveWorldInfo(name, savedData, true);
         await W.updateWorldInfoList?.();
+        if (S.saveMode === 'overwrite' && single) S.sources[0].raw = structuredClone(savedData);
         St.statCache.delete(name);
         if (St.cur?.name === name) await St.reloadIfOpen(name);
         try { W.reloadEditor?.(name); } catch { /* not shown */ }
@@ -1117,7 +1165,8 @@ act('change', {
     'd-prefix': el => { S.prefixSource = el.checked; },
     'd-link': el => { S.linkChar = el.checked; shell.render(); },
     'd-unlink': el => { S.unlinkOld = el.checked; },
-    'd-capon': el => { S.capOn = el.checked; },
+    'd-capon': el => { S.capOn = el.checked; shell.render(); },
+    'd-capn': el => { S.capN = Math.max(1, Math.min(99, Number(el.value) || 1)); shell.render(); },
 });
 
 /** Remember whether the guide was opened or closed, across re-renders. */

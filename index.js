@@ -34,7 +34,7 @@ import { installThemePalette } from './theme-palette.js';
 import { installNightAccent } from './night-palette.js';
 
 const LOG = '[LoreMaster]';
-const VERSION = '0.13.1'; // keep in sync with manifest.json
+const VERSION = '0.13.2'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 /** Every file of the extension, so a hard refresh can replace all of them in the browser cache. */
 const FILES = ['index.js', 'lib.js', 'store.js', 'ui.js', 'prefs.js', 'ai.js', 'backup.js', 'cache.js', 'editor.js', 'doctor.js', 'organize.js', 'update.js', 'settingsview.js', 'look.js', 'diagnostics.js', 'theme-palette.js', 'night-palette.js', 'style.css', 'manifest.json'];
@@ -570,18 +570,19 @@ let lastCut = null;
 function onScanDone(args) {
     const map = args?.activated?.entries;
     if (!(map instanceof Map)) return;
-    const caps = settings().caps;
-    if (caps && Object.keys(caps).length && map.size) {
-        const drop = overCap([...map.values()], caps);
-        if (drop.length) {
-            for (const e of drop) map.delete(`${e.world}.${e.uid}`);
-            lastCut = { at: Date.now(), n: drop.length, names: drop.map(e => e.comment || `#${e.uid}`) };
-            console.info(LOG, `per-turn cap: dropped ${drop.length} entries`, lastCut.names);
-        }
-    }
     try { guardAfterLoop(args, map); } catch (e) { console.error(LOG, 'emergency brake failed', e); }
-    // remember what the finished scan put in, for the status card in settings
+    // apply per-turn cap only on the final scan loop so ST never treats dropped entries as unprocessed mid-loop
     if (!args?.state?.next) {
+        const caps = settings().caps;
+        if (caps && Object.keys(caps).length && map.size) {
+            const drop = overCap([...map.values()], caps);
+            if (drop.length) {
+                for (const e of drop) map.delete(`${e.world}.${e.uid}`);
+                lastCut = { at: Date.now(), n: drop.length, names: drop.map(e => e.comment || `#${e.uid}`) };
+                console.info(LOG, `per-turn cap: dropped ${drop.length} entries`, lastCut.names);
+            }
+        }
+        // remember what the finished scan put in, for the status card in settings
         const act = [...map.values()];
         const books = {};
         for (const e of act) books[e.world] = (books[e.world] ?? 0) + 1;
@@ -920,7 +921,7 @@ function registerCommands() {
     if (E.WORLDINFO_UPDATED) {
         eventSource.on(E.WORLDINFO_UPDATED, async name => {
             St.statCache.delete(name);
-            if (await St.reloadIfOpen(name)) rerender();
+            if (await St.reloadIfOpen(name, { fromEvent: true })) rerender();
         });
     }
     // keep the extra launchers alive if the theme / UI rebuilds those parts

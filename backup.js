@@ -33,4 +33,32 @@ export async function backupList(book) {
         req.onerror = () => rej(req.error);
     });
 }
+export async function backupRename(oldName, newName) {
+    if (!oldName || !newName || oldName === newName) return 0;
+    const db = await idb();
+    const prefix = `entry:${oldName}#`;
+    const newPrefix = `entry:${newName}#`;
+    return new Promise((res, rej) => {
+        const tx = db.transaction(DB.store, 'readwrite');
+        const store = tx.objectStore(DB.store);
+        const req = store.getAll();
+        let moved = 0;
+        req.onsuccess = () => {
+            for (const rec of req.result ?? []) {
+                if (rec.book === oldName) {
+                    rec.book = newName;
+                    store.put(rec);
+                    moved++;
+                } else if (typeof rec.book === 'string' && rec.book.startsWith(prefix)) {
+                    rec.book = newPrefix + rec.book.slice(prefix.length);
+                    store.put(rec);
+                    moved++;
+                }
+            }
+        };
+        tx.oncomplete = () => res(moved);
+        tx.onerror = () => rej(tx.error);
+    });
+}
+
 

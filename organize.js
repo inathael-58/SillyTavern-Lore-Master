@@ -33,6 +33,7 @@ const O = {
     phase: 'idle',          // idle | running | review
     lang: 'th',             // category names: th | en
     rename: true,           // use the AI's titles
+    stripPrefix: false,     // opt-in: strip leading [prefix] when rename is off
     prefix: false,          // also write "[category] " in front of the title
     cats: [],               // [{ name, about }] from the plan
     rows: new Map(),        // String(uid) → { cat, name, take, custom? }  custom = a title the person typed
@@ -41,10 +42,12 @@ const O = {
     label: '', error: '',
     open: new Set(),        // categories unfolded in the review
     abort: null,
+    data: null,             // St.cur.data reference when run() started
+    saving: false,
 };
 
 function reset(book) {
-    Object.assign(O, { book, phase: 'idle', cats: [], rows: new Map(), pending: [], total: 0, label: '', error: '', open: new Set(), abort: null });
+    Object.assign(O, { book, phase: 'idle', cats: [], rows: new Map(), pending: [], total: 0, label: '', error: '', open: new Set(), abort: null, data: null, saving: false });
 }
 
 /** The entries the organiser works on (not the glossary). */
@@ -61,7 +64,11 @@ function finalTitle(e, row) {
     const name = finalName(e, row);
     return O.prefix ? `[${row.cat}] ${name}` : name;
 }
-function finalName(e, row) { return row.custom ?? ((O.rename && row.name) ? row.name : bareTitle(e)); }
+function finalName(e, row) {
+    if (row.custom !== undefined) return row.custom;
+    if (O.rename && row.name) return row.name;
+    return O.stripPrefix ? bareTitle(e) : String(e.comment ?? '').trim();
+}
 const changes = (e, row) => finalTitle(e, row) !== String(e.comment ?? '').trim() || entryCategory(e) !== row.cat;
 
 // ================================================================ view
@@ -93,7 +100,7 @@ function start(all) {
         <div class="lm_setrow lm_setcol"><div><b>ชื่อหมวดเป็นภาษา</b></div>
           <div class="lm_seg" style="grid-template-columns:1fr 1fr">${[['th', 'ไทย'], ['en', 'English']].map(([k, l]) =>
               `<button class="lm_segbtn ${O.lang === k ? 'lm_on' : ''}" data-act="o-lang" data-v="${k}">${l}</button>`).join('')}</div></div>
-        <div class="lm_setrow"><div class="lm_grow"><b>เสนอชื่อเอนทรีใหม่</b><small>ปิดไว้ = จัดหมวดอย่างเดียว ชื่อเดิมไม่เปลี่ยน (ยกเว้นตัดชื่อเล่มในวงเล็บข้างหน้าออก)</small></div>${switchHtml('data-act="o-opt" data-k="rename"', O.rename)}</div>
+        <div class="lm_setrow"><div class="lm_grow"><b>เสนอชื่อเอนทรีใหม่</b><small>ปิดไว้ = จัดหมวดอย่างเดียว คงชื่อเดิมไว้ครบไม่ตัดอะไรออก</small></div>${switchHtml('data-act="o-opt" data-k="rename"', O.rename)}</div>
       </div>
       <button class="lm_btn lm_primary lm_big" data-act="o-run" ${all.length ? '' : 'disabled'}>${icon('fa-wand-magic-sparkles')} เริ่มจัด ${all.length} เอนทรี</button>
       <div class="lm_hint lm_center">ใช้ API ของงาน “จัดหมวด” ในหน้าตั้งค่า → AI (ถ้าไม่ได้ตั้งแยก ใช้ชุดหลัก) · ประมาณ ${nBatches + 1} ครั้ง</div>
@@ -143,7 +150,8 @@ function review(all) {
         </div>
         ${left ? `<div class="lm_warn">${icon('fa-triangle-exclamation')} ยังไม่ได้จัด ${left} เอนทรี${O.error ? ` (${esc(O.error)})` : ''}</div>` : ''}
         ${O.pending.length ? `<div class="lm_row lm_centerrow"><button class="lm_btn" data-act="o-resume">${icon('fa-rotate-right')} จัดต่อที่เหลือ (${O.pending.length} รอบ)</button></div>` : ''}
-        <div class="lm_setrow"><div class="lm_grow"><b>ใช้ชื่อใหม่ที่ AI เสนอ</b><small>ปิด = ใช้ชื่อเดิม (ตัดชื่อเล่มในวงเล็บข้างหน้าออก)</small></div>${switchHtml('data-act="o-opt" data-k="rename"', O.rename)}</div>
+        <div class="lm_setrow"><div class="lm_grow"><b>ใช้ชื่อใหม่ที่ AI เสนอ</b><small>ปิด = คงชื่อเดิมไว้ครบไม่เปลี่ยน</small></div>${switchHtml('data-act="o-opt" data-k="rename"', O.rename)}</div>
+        ${!O.rename ? `<div class="lm_setrow"><div class="lm_grow"><b>ตัดคำนำหน้าในวงเล็บออก</b><small>เช่น <code>[ชื่อเล่ม] Cody</code> → <code>Cody</code></small></div>${switchHtml('data-act="o-opt" data-k="stripPrefix"', O.stripPrefix)}</div>` : ''}
         <div class="lm_setrow"><div class="lm_grow"><b>ใส่หมวดไว้หน้าชื่อด้วย</b><small>เช่น <code>[ทีม] Northpoint Bears</code> เห็นหมวดในหน้า World Info ของ ST ด้วย · ปิด = ชื่อสะอาด หมวดเก็บไว้ในเอนทรี Lore Master จัดกลุ่มให้เหมือนเดิม</small></div>${switchHtml('data-act="o-opt" data-k="prefix"', O.prefix)}</div>
         <div class="lm_hint">แตะชื่อเพื่อแก้ · แตะ ${icon('fa-folder')} เพื่อย้ายหมวด · แตะ ${icon('fa-pen')} ที่หัวหมวดเพื่อเปลี่ยนชื่อหรือรวมหมวด</div>
         <div class="lm_row"><button class="lm_link" data-act="o-all" data-v="1">เลือกทั้งหมด</button><button class="lm_link" data-act="o-all" data-v="0">ไม่เลือกเลย</button><button class="lm_link" data-act="o-fold">${O.open.size ? 'พับทุกหมวด' : 'กางทุกหมวด'}</button></div>
@@ -151,9 +159,9 @@ function review(all) {
       ${names.map(n => catSection(n, groups.get(n))).join('')}
       <div class="lm_bottom_pad"></div>
       <div class="lm_selbar">
-        <button class="lm_btn" data-act="o-cancel">${icon('fa-xmark')} ยกเลิก</button>
+        <button class="lm_btn" data-act="o-cancel" ${O.saving ? 'disabled' : ''}>${icon('fa-xmark')} ยกเลิก</button>
         <span class="lm_grow"></span>
-        <button class="lm_btn lm_primary" data-act="o-apply" ${nTake ? '' : 'disabled'}>${icon('fa-check')} บันทึก ${nTake} เอนทรี</button>
+        <button class="lm_btn lm_primary" data-act="o-apply" ${nTake && !O.saving ? '' : 'disabled'}>${icon('fa-check')} ${O.saving ? 'กำลังบันทึก…' : `บันทึก ${nTake} เอนทรี`}</button>
       </div>`;
 }
 
@@ -191,6 +199,7 @@ function orgRow(e, row) {
 async function run() {
     const all = workEntries();
     if (!all.length) return;
+    if (!O.cats.length) O.data = St.cur?.data ?? null;
     O.phase = 'running'; O.error = ''; O.abort = new AbortController();
     const signal = O.abort.signal;
     // one more go with the same APIs before giving up: an empty or cut-off answer is often a one-off
@@ -240,27 +249,50 @@ async function run() {
 
 async function apply() {
     const book = St.cur;
-    if (!book || book.name !== O.book) return;
+    if (!book || book.name !== O.book || O.saving) return;
     const take = [...O.rows].filter(([uid, r]) => { const e = St.getEntry(uid); return r.take && e && changes(e, r); });
     if (!take.length) return;
     const ok = await confirmBox({
         title: `บันทึก ${take.length} เอนทรี?`, ok: 'บันทึก',
         text: `เปลี่ยนแค่ชื่อและหมวด ไม่แตะคีย์และเนื้อหา<br>สำรองเล่มเดิมทั้งเล่มไว้ในเบราว์เซอร์ก่อน กู้คืนได้จากเมนู ⋯ ของเล่ม → กู้คืนจากสำรอง`,
     });
-    if (!ok) return;
-    try { await backupPut(book.name, book.data); } catch (e) {
-        if (!await confirmBox({ title: 'สำรองไม่สำเร็จ', text: `${esc(e?.message ?? e)}<br>บันทึกต่อโดยไม่มีสำรองไหม`, ok: 'บันทึกต่อ', danger: true })) return;
+    if (!ok || St.cur !== book) return;
+    O.saving = true; shell.render();
+    try {
+        await St.flush();
+        if (O.data && O.data !== book.data) {
+            const proceed = await confirmBox({
+                title: 'เล่มนี้ถูกแก้ระหว่างที่ AI ทำงาน',
+                text: 'มีคนแก้เล่มนี้จากที่อื่นระหว่างจัดหมวด ต้องการบันทึกชื่อและหมวดทับลงไปบนฉบับล่าสุดไหม?',
+                ok: 'บันทึกทับ', danger: true,
+            });
+            if (!proceed) { O.saving = false; shell.render(); return; }
+        }
+        try { await backupPut(book.name, book.data); } catch (e) {
+            if (!await confirmBox({ title: 'สำรองไม่สำเร็จ', text: `${esc(e?.message ?? e)}<br>บันทึกต่อโดยไม่มีสำรองไหม`, ok: 'บันทึกต่อ', danger: true })) {
+                O.saving = false; shell.render(); return;
+            }
+        }
+        let applied = 0;
+        for (const [uid, r] of take) {
+            const e = St.getEntry(uid);
+            if (!e) continue;
+            e.comment = finalTitle(e, r);
+            e.extensions = { ...(e.extensions ?? {}), [CATEGORY_KEY]: r.cat };
+            applied++;
+        }
+        await St.touch(true);
+        if (book.error) throw new Error(book.error);
+        settings().groupBy = 'title'; save();
+        toast.success(`จัดหมวดแล้ว ${applied} เอนทรี`);
+        reset(O.book);
+        back();
+    } catch (e) {
+        console.error('[LoreMaster] organize', e);
+        toast.error(String(e?.message ?? e), 'บันทึกไม่สำเร็จ');
+        O.saving = false;
+        shell.render();
     }
-    for (const [uid, r] of take) {
-        const e = St.getEntry(uid);
-        e.comment = finalTitle(e, r);
-        e.extensions = { ...(e.extensions ?? {}), [CATEGORY_KEY]: r.cat };
-    }
-    St.touch(true);
-    settings().groupBy = 'title'; save();
-    toast.success(`จัดหมวดแล้ว ${take.length} เอนทรี`);
-    reset(O.book);
-    back();
 }
 
 // ================================================================ actions
