@@ -1,6 +1,6 @@
 # Lore Master — handoff for coding agents
 
-Repo `inathael-58/SillyTavern-Lore-Master` (public) · SillyTavern extension · version **0.13.1** · default branch `claude/st-world-info-mobile-bot-import-hvt86r` · handoff written 2026-12-09.
+Repo `inathael-58/SillyTavern-Lore-Master` (public) · SillyTavern extension · version **0.16.0** · default branch `main` · handoff updated 2026-12-21.
 
 The README is the user guide (Thai). This file is for whoever changes the code.
 
@@ -14,7 +14,7 @@ Own settings in extension settings (prefs.js). IndexedDB: book backups before ov
 
 ## Talks to
 
-`globalThis.LoreMaster` (Lore Lens calls `LoreMaster.openEntry`). AI calls use an ordered API list like Memory Hub: `'main'` (ST's current API) or Connection Manager profile ids, falling back to the next on failure.
+`globalThis.LoreMaster` (Lore Lens calls `LoreMaster.openEntry`). Reads `globalThis.LoreLens` stats (`apiVersion >= 1` or `history()` fallback) via `lens.js` and listens to `lorelens:updated`. AI calls use an ordered API list like Memory Hub: `'main'` (ST's current API) or Connection Manager profile ids, falling back to the next on failure.
 
 ## Files
 
@@ -24,23 +24,24 @@ Own settings in extension settings (prefs.js). IndexedDB: book backups before ov
 - `brake-probability.diff` (183 lines) — Leftover patch; see Watch out.
 - `cache.js` (60 lines) — Lore Master — remembers the Thai spellings the AI gave for each name (IndexedDB, this browser), so a name is never asked twice: not when asking again, not for another…
 - `diagnostics.js` (161 lines) — Shared file (same in every repo). Copy whole; never edit here only.
-- `doctor.js` (1128 lines) — ตรวจ & รวม screen.
-- `editor.js` (1180 lines) — Lore Master — the lorebook editor: library (all books) → one book (entries) → one entry. Replaces SillyTavern's World Info panel, built for phones first.
-- `index.js` (932 lines) — Lore Master — SillyTavern extension A mobile-first lorebook manager next to SillyTavern's World Info panel (or, if chosen in Settings, in place of it): • Books: every…
-- `lib.js` (1992 lines) — Lore Master — pure logic (no DOM, no SillyTavern imports), so it can be tested in Node. • read lorebooks from other sites (JanitorAI export, character_book / V2 card,…
+- `doctor.js` — ตรวจ & รวม screen.
+- `editor.js` — Lore Master — the lorebook editor: library (all books) → one book (entries) → one entry. Replaces SillyTavern's World Info panel, built for phones first.
+- `index.js` — Lore Master — SillyTavern extension A mobile-first lorebook manager next to SillyTavern's World Info panel (or, if chosen in Settings, in place of it): • Books: every…
+- `lens.js` — Read-only bridge adapter for `globalThis.LoreLens` stats with cache and legacy `history()` fallback.
+- `lib.js` — Lore Master — pure logic (no DOM, no SillyTavern imports), so it can be tested in Node. • read lorebooks from other sites (JanitorAI export, character_book / V2 card,…
 - `look.js` (438 lines) — Lore Master — how the entry points look (idea from Chat Browser's launcher look): • the floating button: shape (or a mask such as a hexagon, shield or heart, or no shape…
 - `manifest.json` (13 lines) — ST extension manifest.
 - `night-palette.js` (53 lines) — Shared file (same in every repo). Copy whole; never edit here only.
-- `organize.js` (329 lines) — Lore Master — AI organiser: sort a book's entries into categories and give them short, tidy titles. 1. plan one request with every title: the AI picks 4–12 categories…
+- `organize.js` — Lore Master — AI organiser: sort a book's entries into categories and give them short, tidy titles. 1. plan one request with every title: the AI picks 4–12 categories…
 - `package.json` (6 lines)
 - `prefs.js` (66 lines) — Lore Master — this extension's own settings (stored in SillyTavern's extension settings).
 - `settingsview.js` (334 lines) — Lore Master — settings screen: SillyTavern's global World Info settings (in plain Thai) and Lore Master's own options.
 - `store.js` (408 lines) — **The only file that reads/writes ST lorebook data.** Views never call ST directly.
-- `style.css` (1024 lines) — Lore Master — follows the SillyTavern theme through its variables, with optional light / dark schemes. Mobile first: a full-screen app with a bottom bar; a centred…
-- `test/lib.test.mjs` (864 lines) — tests
+- `style.css` — Lore Master — follows the SillyTavern theme through its variables, with optional light / dark schemes. Mobile first: a full-screen app with a bottom bar; a centred…
+- `test/lib.test.mjs` — tests
 - `theme-palette.js` (247 lines) — Shared file (same in every repo). Copy whole; never edit here only.
 - `ui.js` (251 lines) — Lore Master — small UI toolkit shared by the views: action registry, dialogs, sheets.
-- `update.js` (297 lines) — Update a book from a newer file (entries paired by title, then text, then keys).
+- `update.js` — Update a book from a newer file (entries paired by title, then text, then keys).
 
 ## Build, test, release
 
@@ -49,7 +50,6 @@ Own settings in extension settings (prefs.js). IndexedDB: book backups before ov
 
 ## Watch out
 
-- **Default branch is `claude/st-world-info-mobile-bot-import-hvt86r`, not `main`.** Branch from and open PRs against it (or change the default on GitHub first).
 - `brake-probability.diff` at the root is a leftover patch from Nov 11. It no longer applies to the current code. Don't apply it blindly; ask the owner whether the idea is still wanted.
 - The owner wants to edit functions by hand: keep functions small and comments clear, and say which file a change lives in.
 
