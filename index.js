@@ -32,12 +32,13 @@ import { applyLaunch, applyTop, applyMenu, setAlert, openLookEditor } from './lo
 import { createDiagnostics } from './diagnostics.js';
 import { installThemePalette } from './theme-palette.js';
 import { installNightAccent } from './night-palette.js';
+import { invalidateLensCache } from './lens.js';
 
 const LOG = '[LoreMaster]';
-const VERSION = '0.15.0'; // keep in sync with manifest.json
+const VERSION = '0.16.0'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 /** Every file of the extension, so a hard refresh can replace all of them in the browser cache. */
-const FILES = ['index.js', 'lib.js', 'store.js', 'ui.js', 'prefs.js', 'ai.js', 'backup.js', 'cache.js', 'editor.js', 'doctor.js', 'organize.js', 'update.js', 'settingsview.js', 'look.js', 'diagnostics.js', 'theme-palette.js', 'night-palette.js', 'style.css', 'manifest.json'];
+const FILES = ['index.js', 'lib.js', 'store.js', 'lens.js', 'ui.js', 'prefs.js', 'ai.js', 'backup.js', 'cache.js', 'editor.js', 'doctor.js', 'organize.js', 'update.js', 'settingsview.js', 'look.js', 'diagnostics.js', 'theme-palette.js', 'night-palette.js', 'style.css', 'manifest.json'];
 
 // Extensions > Lore Master > Diagnose (and /lore-debug): opens Lore Master, measures it, reports.
 const DIAG = createDiagnostics({
@@ -923,7 +924,8 @@ function registerCommands() {
     // re-draw when the chat / links change, but never under the user's fingers while they type
     const typing = () => { const a = document.activeElement; return !!a && root?.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName); };
     const rerender = () => { if (UI.open && !typing()) render(); };
-    for (const ev of [E.CHAT_CHANGED, E.WORLDINFO_SETTINGS_UPDATED, E.CHARACTER_EDITED].filter(Boolean)) eventSource.on(ev, rerender);
+    for (const ev of [E.CHAT_CHANGED, E.WORLDINFO_SETTINGS_UPDATED, E.CHARACTER_EDITED].filter(Boolean)) eventSource.on(ev, () => { invalidateLensCache(); rerender(); });
+    window.addEventListener('lorelens:updated', () => { invalidateLensCache(); rerender(); });
     if (E.CHAT_CHANGED) eventSource.on(E.CHAT_CHANGED, () => setTimeout(warnBigBooks, 800));
     if (E.WORLDINFO_UPDATED) {
         eventSource.on(E.WORLDINFO_UPDATED, async name => {
